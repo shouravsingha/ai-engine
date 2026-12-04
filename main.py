@@ -227,6 +227,8 @@ def get_telemetry():
         "daily_pnl": orchestrator.shield.daily_realized_pnl,
         "avg_spread": orchestrator.shield.get_rolling_avg_spread(symbol=cfg.symbol),
         "quarantined_setups": orchestrator.evolver.quarantined_setups,
+        "hq_quarantines_count": len(orchestrator.hq_learner.active_quarantines),
+        "hq_pending_proposals": len(orchestrator.db.get_hq_proposals(status="PENDING", limit=20)),
         "news_events_count": len(orchestrator.news.events),
     })
 
@@ -283,6 +285,52 @@ def get_report():
 def get_suggestions():
     sugg = orchestrator.analytics.suggest_threshold_adjustments()
     return JSONResponse(sugg)
+
+
+@app.get("/api/hq/status")
+def get_hq_status():
+    """Returns HQ Auto-Learner edge matrix, active quarantines, proposals, and latest report."""
+    edge_data = orchestrator.hq_learner.compute_edge_matrix()
+    latest_report = orchestrator.db.get_latest_hq_daily_report()
+    quarantines = orchestrator.db.get_hq_quarantines(active_only=True)
+    pending = orchestrator.db.get_hq_proposals(status="PENDING", limit=20)
+    applied = orchestrator.db.get_hq_proposals(status="APPLIED", limit=10)
+    post_mortems = orchestrator.db.get_recent_post_mortems(limit=15)
+    return JSONResponse({
+        "hq_learner_enabled": getattr(cfg.learning, "hq_learner_enabled", True),
+        "hq_auto_apply": getattr(cfg.learning, "hq_auto_apply", False),
+        "bucket_quarantine_enabled": getattr(cfg.learning, "hq_bucket_quarantine_enabled", True),
+        "edge_matrix": edge_data,
+        "latest_report": latest_report,
+        "active_quarantines": quarantines,
+        "pending_proposals": pending,
+        "applied_proposals": applied,
+        "recent_post_mortems": post_mortems,
+    })
+
+
+@app.post("/api/hq/run")
+def run_hq_audit():
+    """Runs HQ Auto-Learner nightly audit & proposal generation immediately."""
+    replay_df = orchestrator.fetch_rates("M5", count=150, symbol=cfg.symbol)
+    report = orchestrator.hq_learner.run_nightly_audit(replay_df=replay_df, force=True)
+    return JSONResponse({"status": "success", "report": report})
+
+
+@app.post("/api/hq/apply")
+def apply_hq_proposal(proposal_id: Optional[int] = None):
+    """Applies a replay-verified pending HQ proposal safely with config backup."""
+    res = orchestrator.hq_learner.apply_proposal(proposal_id=proposal_id)
+    code = 200 if res.get("status") in ("applied", "noop") else 400
+    return JSONResponse(res, status_code=code)
+
+
+@app.post("/api/hq/rollback")
+def rollback_hq_proposal():
+    """Rolls back the most recently applied HQ config change."""
+    res = orchestrator.hq_learner.rollback_last_proposal()
+    code = 200 if res.get("status") in ("rolled_back", "noop") else 400
+    return JSONResponse(res, status_code=code)
 
 
 @app.post("/api/cycle")

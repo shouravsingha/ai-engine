@@ -84,6 +84,14 @@ class NewsConfig:
 class LearningConfig:
     enable_auto_quarantine: bool = True
     min_samples_for_quarantine: int = 10
+    hq_learner_enabled: bool = True
+    hq_auto_apply: bool = False
+    hq_bucket_quarantine_enabled: bool = True
+    hq_quarantine_min_samples: int = 15
+    hq_quarantine_max_pf: float = 0.85
+    hq_quarantine_max_avg_r: float = -0.15
+    hq_lookback_days: int = 14
+    hq_rollback_check_trades: int = 20
 
 
 @dataclass

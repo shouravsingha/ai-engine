@@ -9,6 +9,7 @@ import os
 import sqlite3
 import json
 import shutil
+from contextlib import contextmanager
 import pandas as pd
 from datetime import datetime, timezone
 from typing import Dict, Any, List, Optional
@@ -27,10 +28,15 @@ class DatabaseManager:
         os.makedirs(BACKUP_DIR, exist_ok=True)
         self.init_db()
 
-    def get_connection(self) -> sqlite3.Connection:
+    @contextmanager
+    def get_connection(self):
         conn = sqlite3.connect(self.db_path, timeout=30.0)
         conn.row_factory = sqlite3.Row
-        return conn
+        try:
+            with conn:
+                yield conn
+        finally:
+            conn.close()
 
     def init_db(self):
         """Initializes tables and runs automated lightweight column migrations."""
@@ -160,6 +166,81 @@ class DatabaseManager:
             for col, col_type in needed_cols.items():
                 if col not in existing_cols:
                     cursor.execute(f"ALTER TABLE trades ADD COLUMN {col} {col_type}")
+
+            # 6. HQ Auto-Learner: Per-Trade Forensic Post-Mortems
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS trade_post_mortems (
+                ticket INTEGER PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                setup_type TEXT,
+                session TEXT,
+                regime TEXT,
+                side TEXT,
+                pnl REAL DEFAULT 0.0,
+                realized_r REAL DEFAULT 0.0,
+                mae_r REAL DEFAULT 0.0,
+                mfe_r REAL DEFAULT 0.0,
+                sl_vs_atr REAL DEFAULT 0.0,
+                verdict TEXT NOT NULL,
+                tags_json TEXT,
+                finding TEXT,
+                created_at_utc TEXT NOT NULL
+            )
+            """)
+
+            # 7. HQ Auto-Learner: Persistent Soft Auto-Quarantines
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS hq_quarantines (
+                bucket_key TEXT PRIMARY KEY,
+                symbol TEXT NOT NULL,
+                setup_type TEXT NOT NULL,
+                session TEXT NOT NULL,
+                samples INTEGER DEFAULT 0,
+                win_rate REAL DEFAULT 0.0,
+                profit_factor REAL DEFAULT 0.0,
+                avg_r REAL DEFAULT 0.0,
+                net_pnl REAL DEFAULT 0.0,
+                reason TEXT,
+                active INTEGER DEFAULT 1,
+                updated_at_utc TEXT NOT NULL
+            )
+            """)
+
+            # 8. HQ Auto-Learner: Nightly HQ Reports
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS hq_daily_reports (
+                day_utc TEXT PRIMARY KEY,
+                total_trades INTEGER DEFAULT 0,
+                win_rate REAL DEFAULT 0.0,
+                net_pnl REAL DEFAULT 0.0,
+                profit_factor REAL DEFAULT 0.0,
+                avg_r REAL DEFAULT 0.0,
+                top_winner_json TEXT,
+                top_bleeder_json TEXT,
+                edge_matrix_json TEXT,
+                recommendations_json TEXT,
+                summary_text TEXT,
+                created_at_utc TEXT NOT NULL
+            )
+            """)
+
+            # 9. HQ Auto-Learner: Replay-Verified Parameter Proposals
+            cursor.execute("""
+            CREATE TABLE IF NOT EXISTS hq_proposals (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                day_utc TEXT NOT NULL,
+                param_path TEXT NOT NULL,
+                current_value TEXT NOT NULL,
+                proposed_value TEXT NOT NULL,
+                reason TEXT NOT NULL,
+                replay_summary_json TEXT,
+                status TEXT NOT NULL DEFAULT 'PENDING',
+                config_backup_path TEXT,
+                applied_at_utc TEXT,
+                baseline_trade_count INTEGER DEFAULT 0,
+                created_at_utc TEXT NOT NULL
+            )
+            """)
 
             conn.commit()
 
@@ -369,3 +450,208 @@ class DatabaseManager:
             df_trades.to_csv(trades_csv, index=False)
 
         return {"decisions_csv": decisions_csv, "trades_csv": trades_csv}
+
+    # -----------------------------------------------------------------------
+    # HQ Auto-Learner Persistence Helpers
+    # -----------------------------------------------------------------------
+    def save_post_mortem(self, pm: Dict[str, Any]):
+        """Persists forensic post-mortem record for a closed trade."""
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        with self.get_connection() as conn:
+            conn.execute("""
+            INSERT OR REPLACE INTO trade_post_mortems (
+                ticket, symbol, setup_type, session, regime, side,
+                pnl, realized_r, mae_r, mfe_r, sl_vs_atr,
+                verdict, tags_json, finding, created_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                int(pm["ticket"]),
+                str(pm.get("symbol", "UNKNOWN")),
+                str(pm.get("setup_type", "UNKNOWN")),
+                str(pm.get("session", "UNKNOWN")),
+                str(pm.get("regime", "UNKNOWN")),
+                str(pm.get("side", "BUY")),
+                float(pm.get("pnl", 0.0)),
+                float(pm.get("realized_r", 0.0)),
+                float(pm.get("mae_r", 0.0)),
+                float(pm.get("mfe_r", 0.0)),
+                float(pm.get("sl_vs_atr", 0.0)),
+                str(pm.get("verdict", "UNKNOWN")),
+                json.dumps(pm.get("tags", []), ensure_ascii=False),
+                str(pm.get("finding", "")),
+                now_str,
+            ))
+            conn.commit()
+
+    def get_recent_post_mortems(self, limit: int = 20) -> List[Dict[str, Any]]:
+        """Fetches recent persisted trade post-mortems."""
+        with self.get_connection() as conn:
+            rows = conn.execute(
+                "SELECT * FROM trade_post_mortems ORDER BY created_at_utc DESC, ticket DESC LIMIT ?",
+                (limit,),
+            ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                try:
+                    d["tags"] = json.loads(d.get("tags_json") or "[]")
+                except Exception:
+                    d["tags"] = []
+                out.append(d)
+            return out
+
+    def upsert_hq_quarantine(self, item: Dict[str, Any]):
+        """Saves or updates a bucket-level soft quarantine entry."""
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        with self.get_connection() as conn:
+            conn.execute("""
+            INSERT OR REPLACE INTO hq_quarantines (
+                bucket_key, symbol, setup_type, session, samples,
+                win_rate, profit_factor, avg_r, net_pnl, reason, active, updated_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                item["bucket_key"],
+                item["symbol"],
+                item["setup_type"],
+                item["session"],
+                int(item.get("samples", 0)),
+                float(item.get("win_rate", 0.0)),
+                float(item.get("profit_factor", 0.0)),
+                float(item.get("avg_r", 0.0)),
+                float(item.get("net_pnl", 0.0)),
+                str(item.get("reason", "")),
+                1 if item.get("active", True) else 0,
+                now_str,
+            ))
+            conn.commit()
+
+    def get_hq_quarantines(self, active_only: bool = True) -> List[Dict[str, Any]]:
+        """Returns persisted HQ bucket quarantines."""
+        with self.get_connection() as conn:
+            sql = "SELECT * FROM hq_quarantines"
+            if active_only:
+                sql += " WHERE active = 1"
+            sql += " ORDER BY net_pnl ASC"
+            return [dict(r) for r in conn.execute(sql).fetchall()]
+
+    def save_hq_daily_report(self, report: Dict[str, Any]):
+        """Persists daily HQ learning report."""
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        with self.get_connection() as conn:
+            conn.execute("""
+            INSERT OR REPLACE INTO hq_daily_reports (
+                day_utc, total_trades, win_rate, net_pnl, profit_factor, avg_r,
+                top_winner_json, top_bleeder_json, edge_matrix_json,
+                recommendations_json, summary_text, created_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                report["day_utc"],
+                int(report.get("total_trades", 0)),
+                float(report.get("win_rate", 0.0)),
+                float(report.get("net_pnl", 0.0)),
+                float(report.get("profit_factor", 0.0)),
+                float(report.get("avg_r", 0.0)),
+                json.dumps(report.get("top_winner"), ensure_ascii=False),
+                json.dumps(report.get("top_bleeder"), ensure_ascii=False),
+                json.dumps(report.get("edge_matrix", []), ensure_ascii=False),
+                json.dumps(report.get("recommendations", []), ensure_ascii=False),
+                str(report.get("summary_text", "")),
+                now_str,
+            ))
+            conn.commit()
+
+    def get_latest_hq_daily_report(self, day_utc: Optional[str] = None) -> Optional[Dict[str, Any]]:
+        """Returns latest (or specified UTC day) persisted HQ report."""
+        with self.get_connection() as conn:
+            if day_utc:
+                row = conn.execute("SELECT * FROM hq_daily_reports WHERE day_utc = ?", (day_utc,)).fetchone()
+            else:
+                row = conn.execute("SELECT * FROM hq_daily_reports ORDER BY day_utc DESC LIMIT 1").fetchone()
+            if not row:
+                return None
+            d = dict(row)
+            for src, dst in (
+                ("top_winner_json", "top_winner"),
+                ("top_bleeder_json", "top_bleeder"),
+                ("edge_matrix_json", "edge_matrix"),
+                ("recommendations_json", "recommendations"),
+            ):
+                try:
+                    d[dst] = json.loads(d.pop(src) or "null")
+                except Exception:
+                    d[dst] = None
+            return d
+
+    def create_hq_proposal(self, prop: Dict[str, Any]) -> int:
+        """Inserts a new config tuning proposal."""
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        with self.get_connection() as conn:
+            cur = conn.execute("""
+            INSERT INTO hq_proposals (
+                day_utc, param_path, current_value, proposed_value, reason,
+                replay_summary_json, status, config_backup_path, applied_at_utc,
+                baseline_trade_count, created_at_utc
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """, (
+                prop["day_utc"],
+                prop["param_path"],
+                json.dumps(prop["current_value"]),
+                json.dumps(prop["proposed_value"]),
+                str(prop["reason"]),
+                json.dumps(prop.get("replay_summary", {}), ensure_ascii=False),
+                prop.get("status", "PENDING"),
+                prop.get("config_backup_path"),
+                prop.get("applied_at_utc"),
+                int(prop.get("baseline_trade_count", 0)),
+                now_str,
+            ))
+            conn.commit()
+            return cur.lastrowid
+
+    def get_hq_proposals(self, status: Optional[str] = None, limit: int = 20) -> List[Dict[str, Any]]:
+        """Lists HQ config proposals."""
+        with self.get_connection() as conn:
+            if status:
+                rows = conn.execute(
+                    "SELECT * FROM hq_proposals WHERE status = ? ORDER BY id DESC LIMIT ?",
+                    (status, limit),
+                ).fetchall()
+            else:
+                rows = conn.execute(
+                    "SELECT * FROM hq_proposals ORDER BY id DESC LIMIT ?",
+                    (limit,),
+                ).fetchall()
+            out = []
+            for r in rows:
+                d = dict(r)
+                for key in ("current_value", "proposed_value"):
+                    try:
+                        d[key] = json.loads(d[key])
+                    except Exception:
+                        pass
+                try:
+                    d["replay_summary"] = json.loads(d.pop("replay_summary_json") or "{}")
+                except Exception:
+                    d["replay_summary"] = {}
+                out.append(d)
+            return out
+
+    def update_hq_proposal_status(
+        self,
+        proposal_id: int,
+        status: str,
+        config_backup_path: Optional[str] = None,
+        baseline_trade_count: Optional[int] = None,
+    ):
+        """Updates status and optional rollback metadata on an HQ proposal."""
+        now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S") if status == "APPLIED" else None
+        with self.get_connection() as conn:
+            conn.execute("""
+            UPDATE hq_proposals
+            SET status = ?,
+                config_backup_path = COALESCE(?, config_backup_path),
+                applied_at_utc = COALESCE(?, applied_at_utc),
+                baseline_trade_count = COALESCE(?, baseline_trade_count)
+            WHERE id = ?
+            """, (status, config_backup_path, now_str, baseline_trade_count, int(proposal_id)))
+            conn.commit()

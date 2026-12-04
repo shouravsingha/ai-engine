@@ -132,7 +132,8 @@ class TradeJournal:
                    t.open_time, t.close_time
             FROM trades t
             LEFT JOIN decisions d ON t.decision_id = d.id
-            WHERE t.status != 'OPEN' AND t.close_time IS NOT NULL
+            WHERE t.status IN ('CLOSED_TP', 'CLOSED_SL', 'CLOSED_MANUAL')
+              AND t.close_time IS NOT NULL
             ORDER BY t.open_time DESC
             LIMIT ?
             """
@@ -154,7 +155,8 @@ class TradeJournal:
                    t.open_time, t.close_time
             FROM trades t
             LEFT JOIN decisions d ON t.decision_id = d.id
-            WHERE t.status != 'OPEN' AND t.close_time IS NOT NULL
+            WHERE t.status IN ('CLOSED_TP', 'CLOSED_SL', 'CLOSED_MANUAL')
+              AND t.close_time IS NOT NULL
             """
             df = pd.read_sql_query(query, conn)
 
@@ -239,7 +241,8 @@ class TradeJournal:
                    t.open_time, t.close_time
             FROM trades t
             LEFT JOIN decisions d ON t.decision_id = d.id
-            WHERE t.close_time >= ?
+            WHERE t.status IN ('CLOSED_TP', 'CLOSED_SL', 'CLOSED_MANUAL')
+              AND t.close_time >= ?
             """
             df_week = pd.read_sql_query(query, conn, params=(seven_days_ago,))
 

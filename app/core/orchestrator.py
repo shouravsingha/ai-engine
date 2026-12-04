@@ -44,6 +44,7 @@ from app.recovery.crash_recovery import CrashRecovery
 from app.learning.analytics import AnalyticsEngine
 from app.learning.strategy_evolver import StrategyEvolver
 from app.learning.journal import TradeJournal
+from app.learning.hq_learner import HQLearner
 
 
 class MasterOrchestrator:
@@ -68,6 +69,7 @@ class MasterOrchestrator:
         self.trade_manager = TradeManager(bridge=self.exness, journal=self.journal)
         self.recovery = CrashRecovery(db_manager=self.db, trade_manager=self.trade_manager)
         self.evolver = StrategyEvolver(journal=self.journal)
+        self.hq_learner = HQLearner(db=self.db, analytics=self.analytics)
         self.risk_manager = RiskManager(kill_switch_dd_pct=cfg.circuit_breaker.kill_switch_drawdown_pct)
         self._mt5_disconnect_alerted = False
 
@@ -276,10 +278,29 @@ class MasterOrchestrator:
             return (
                 f"🧪 <b>MAE / MFE Quantitative Suggestions:</b>\n"
                 f"Sample: {sugg['sample_size']} closed trades\n"
-                f"Avg Winner MAE: ${sugg['avg_winner_mae']:.2f}\n"
-                f"Avg Loser MFE: ${sugg['avg_loser_mfe']:.2f}\n\n"
+                f"Avg Winner MAE: {sugg.get('avg_winner_mae_r', 0.0):.2f}R (${sugg['avg_winner_mae']:.2f})\n"
+                f"Avg Loser MFE: {sugg.get('avg_loser_mfe_r', 0.0):.2f}R (${sugg['avg_loser_mfe']:.2f})\n\n"
                 f"Recommendations:\n• {rec_text}"
             )
+        elif c.startswith("/hq_apply"):
+            parts = c.split()
+            pid = int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None
+            res = self.hq_learner.apply_proposal(proposal_id=pid)
+            if res.get("status") == "applied":
+                return (
+                    f"✅ <b>HQ PROPOSAL #{res['proposal_id']} APPLIED</b>\n"
+                    f"<code>{res['param_path']}</code>: {res['previous_value']} → <b>{res['applied_value']}</b>\n"
+                    f"Backup saved; use <code>/hq_rollback</code> to revert anytime."
+                )
+            return f"ℹ️ HQ Apply: {res.get('message', res.get('status'))}"
+        elif c.startswith("/hq_rollback"):
+            res = self.hq_learner.rollback_last_proposal()
+            if res.get("status") == "rolled_back":
+                return f"↩️ <b>HQ ROLLED BACK</b> proposal #{res['proposal_id']} (<code>{res['param_path']}</code>)."
+            return f"ℹ️ HQ Rollback: {res.get('message', res.get('status'))}"
+        elif c.startswith("/hq"):
+            report = self.hq_learner.run_nightly_audit(force=True)
+            return report.get("summary_text") or self.hq_learner.format_telegram_hq_brief(report)
         return ""
 
     def sync_closed_trades(self, open_positions: List[Dict[str, Any]], pending_orders: Optional[List[Dict[str, Any]]] = None):
@@ -390,6 +411,34 @@ class MasterOrchestrator:
                 )
                 self.log(f"🧪 Post-Mortem #{tkt}: {pm.get('verdict')} — {pm.get('findings', [''])[0]}")
                 self.evolver.evaluate_setup_portfolio()
+                if hasattr(self, "hq_learner"):
+                    db_trade = None
+                    try:
+                        with self.db.get_connection() as conn:
+                            db_trade = conn.execute(
+                                "SELECT setup_type, session, regime, mae, mfe FROM trades WHERE ticket = ?",
+                                (tkt,),
+                            ).fetchone()
+                    except Exception:
+                        db_trade = None
+                    hq_pm = self.hq_learner.record_trade_post_mortem(
+                        ticket=tkt,
+                        symbol=sym,
+                        side=state.get("side", "BUY"),
+                        entry=state["entry_price"],
+                        sl=state.get("initial_sl", state["entry_price"]),
+                        tp=state.get("initial_tp", state["entry_price"]),
+                        exit_price=close_price,
+                        pnl=profit,
+                        realized_r=realized_r,
+                        setup_type=(db_trade["setup_type"] if db_trade else None) or state.get("setup_type", "UNKNOWN"),
+                        session=(db_trade["session"] if db_trade else None) or state.get("session", "UNKNOWN"),
+                        regime=(db_trade["regime"] if db_trade else None) or state.get("regime", "UNKNOWN"),
+                        mae_price=float(db_trade["mae"] or 0.0) if db_trade else 0.0,
+                        mfe_price=float(db_trade["mfe"] or 0.0) if db_trade else 0.0,
+                    )
+                    self.log(f"🏛️ HQ Forensic #{tkt}: {hq_pm['verdict']} ({hq_pm['mfe_r']:.2f}R MFE)")
+                    self.hq_learner.refresh_bucket_quarantines()
             except Exception:
                 pass
             self.telegram.send_exit_alert({
@@ -400,14 +449,23 @@ class MasterOrchestrator:
             }, balance=self.exness.equity or self.exness.balance)
 
     def maybe_send_daily_report(self):
-        """Sends automated daily performance report once per UTC day at configured hour."""
+        """Sends automated daily performance + HQ learning brief once per UTC day (with catch-up)."""
         now_utc = datetime.now(timezone.utc)
         today_str = now_utc.strftime("%Y-%m-%d")
-        if now_utc.hour == cfg.journal.daily_report_hour_utc and self._last_daily_report_day != today_str:
+        if now_utc.hour >= cfg.journal.daily_report_hour_utc and self._last_daily_report_day != today_str:
             self._last_daily_report_day = today_str
             try:
-                stats = self.analytics.compute_daily_performance()
-                msg = self.analytics.format_daily_telegram_report(stats)
+                if hasattr(self, "hq_learner") and getattr(cfg.learning, "hq_learner_enabled", True):
+                    replay_df = None
+                    try:
+                        replay_df = self.fetch_rates("M5", count=150, symbol=self.symbol)
+                    except Exception:
+                        replay_df = None
+                    hq_report = self.hq_learner.run_nightly_audit(day_utc=today_str, replay_df=replay_df)
+                    msg = hq_report.get("summary_text") or self.hq_learner.format_telegram_hq_brief(hq_report)
+                else:
+                    stats = self.analytics.compute_daily_performance()
+                    msg = self.analytics.format_daily_telegram_report(stats)
                 self.telegram.send_message(msg, force=True)
                 self.db.backup_database()
             except Exception:
@@ -808,6 +866,12 @@ class MasterOrchestrator:
                 setup_name = str(candidate.get("setup_type", "UNKNOWN"))
                 if getattr(cfg.learning, "enable_auto_quarantine", True) and self.evolver.is_setup_quarantined(setup_name):
                     continue
+                if hasattr(self, "hq_learner"):
+                    bucket_session = shield_res.get("session") or curr_sess_label
+                    q_reason = self.hq_learner.is_bucket_quarantined(target_symbol, setup_name, bucket_session)
+                    if q_reason:
+                        self._log_veto_once(f"HQ_Q:{target_symbol}:{setup_name}:{bucket_session}", m5_candle_ts, f"🛡️ {q_reason}")
+                        continue
 
                 rules_key = f"RULES:{target_symbol}:{setup_name}"
                 sizing_key = f"SIZING:{target_symbol}:{setup_name}"

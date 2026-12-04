@@ -11,7 +11,8 @@ import {
   Pause,
   ShieldCheck,
   Cpu,
-  BarChart3
+  BarChart3,
+  BrainCircuit
 } from 'lucide-react';
 import OdometerNumber from './OdometerNumber';
 import { sound } from '../utils/audio';
@@ -21,6 +22,7 @@ export default function HeaderNav({
   onOpenAgents,
   onOpenDesk,
   onOpenFootprint,
+  onOpenHQ,
   onOpenTelemetry,
   onToggleSupervisor,
   onPanicFlat,
@@ -149,6 +151,25 @@ export default function HeaderNav({
         >
           <BarChart3 className="w-3.5 h-3.5 text-emerald-400" />
           <span className="hidden sm:inline">Footprint</span>
+        </motion.button>
+
+        {/* HQ Auto-Learner Toggle */}
+        <motion.button
+          whileTap={{ scale: 0.95 }}
+          onClick={() => {
+            sound.playTick();
+            onOpenHQ();
+          }}
+          className="px-2.5 py-1 rounded-md text-xs font-medium flex items-center space-x-1.5 bg-amber-500/10 text-amber-300 border border-amber-500/25 hover:bg-amber-500/20 transition-colors"
+          title="HQ Auto-Learner & Edge Matrix"
+        >
+          <BrainCircuit className="w-3.5 h-3.5 text-amber-400" />
+          <span className="hidden sm:inline">HQ</span>
+          {telemetry?.hq_pending_proposals > 0 && (
+            <span className="w-4 h-4 rounded-full bg-amber-500/30 text-amber-200 text-[10px] flex items-center justify-center font-mono">
+              {telemetry.hq_pending_proposals}
+            </span>
+          )}
         </motion.button>
 
         {/* Telemetry Drawer Toggle */}

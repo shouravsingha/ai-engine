@@ -6,6 +6,7 @@ import AgentDrawer from './components/AgentDrawer';
 import DecisionDeskDrawer from './components/DecisionDeskDrawer';
 import TelemetryDrawer from './components/TelemetryDrawer';
 import OrderFlowFootprintDrawer from './components/OrderFlowFootprintDrawer';
+import HQLearnerDrawer from './components/HQLearnerDrawer';
 import ErrorBoundary from './components/ErrorBoundary';
 import { sound } from './utils/audio';
 
@@ -14,6 +15,7 @@ export default function App() {
   const [isAgentsOpen, setIsAgentsOpen] = useState(false);
   const [isDeskOpen, setIsDeskOpen] = useState(false);
   const [isFootprintOpen, setIsFootprintOpen] = useState(false);
+  const [isHQOpen, setIsHQOpen] = useState(false);
   const [isTelemetryOpen, setIsTelemetryOpen] = useState(false);
   const [muted, setMuted] = useState(false);
 
@@ -101,6 +103,7 @@ export default function App() {
         onOpenAgents={() => setIsAgentsOpen(true)}
         onOpenDesk={() => setIsDeskOpen(true)}
         onOpenFootprint={() => setIsFootprintOpen(true)}
+        onOpenHQ={() => setIsHQOpen(true)}
         onOpenTelemetry={() => setIsTelemetryOpen(true)}
         onToggleSupervisor={handleToggleSupervisor}
         onPanicFlat={handlePanicFlat}
@@ -138,6 +141,11 @@ export default function App() {
       <OrderFlowFootprintDrawer
         isOpen={isFootprintOpen}
         onClose={() => setIsFootprintOpen(false)}
+      />
+
+      <HQLearnerDrawer
+        isOpen={isHQOpen}
+        onClose={() => setIsHQOpen(false)}
       />
 
       <TelemetryDrawer

@@ -195,6 +195,14 @@ sizing:
 learning:
   enable_auto_quarantine: false      # Disabled to prevent quarantining high-frequency M1 scalps
   min_samples_for_quarantine: 10
+  hq_learner_enabled: true           # Nightly + post-trade HQ Auto-Learner
+  hq_auto_apply: false               # Option A: false = 1-click /hq_apply (Option B: true = auto-apply + 20-trade rollback)
+  hq_bucket_quarantine_enabled: true # Soft-pause bleeding (symbol, setup, session) buckets with N>=15
+  hq_quarantine_min_samples: 15
+  hq_quarantine_max_pf: 0.85
+  hq_quarantine_max_avg_r: -0.15
+  hq_lookback_days: 14
+  hq_rollback_check_trades: 20
 
 # ---------------------------------------------------------------------------
 # TRADE MANAGER (Breakeven, Trailing, Partials)
