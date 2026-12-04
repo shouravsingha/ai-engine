@@ -10,7 +10,8 @@ import {
   Play, 
   Pause,
   ShieldCheck,
-  Cpu
+  Cpu,
+  BarChart3
 } from 'lucide-react';
 import OdometerNumber from './OdometerNumber';
 import { sound } from '../utils/audio';
@@ -19,6 +20,7 @@ export default function HeaderNav({
   telemetry,
   onOpenAgents,
   onOpenDesk,
+  onOpenFootprint,
   onOpenTelemetry,
   onToggleSupervisor,
   onPanicFlat,
@@ -133,6 +135,20 @@ export default function HeaderNav({
         >
           <Layers className="w-3.5 h-3.5 text-purple-400" />
           <span className="hidden sm:inline">Desk</span>
+        </motion.button>
+
+        {/* Order Flow Footprint Toggle */}
+        <motion.button
+          whileTap={{ scale: 0.95 }}
+          onClick={() => {
+            sound.playTick();
+            onOpenFootprint();
+          }}
+          className="px-2.5 py-1 rounded-md text-xs font-medium flex items-center space-x-1.5 bg-emerald-500/10 text-emerald-400 border border-emerald-500/25 hover:bg-emerald-500/20 transition-colors"
+          title="Live Order Flow Footprint"
+        >
+          <BarChart3 className="w-3.5 h-3.5 text-emerald-400" />
+          <span className="hidden sm:inline">Footprint</span>
         </motion.button>
 
         {/* Telemetry Drawer Toggle */}

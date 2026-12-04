@@ -11,9 +11,13 @@ import {
   Compass,
   ArrowUpRight,
   ArrowDownRight,
-  Crosshair
+  Crosshair,
+  BarChart3,
+  Layers
 } from 'lucide-react';
 import { sound } from '../utils/audio';
+import FootprintChartCanvas from './FootprintChartCanvas';
+import ErrorBoundary from './ErrorBoundary';
 
 export default function ChartViewport({ matrix }) {
   const chartContainerRef = useRef(null);
@@ -21,12 +25,15 @@ export default function ChartViewport({ matrix }) {
   const seriesRef = useRef(null);
   const priceLinesRef = useRef([]);
 
+  const [chartMode, setChartMode] = useState('footprint'); // 'footprint' (Default screenshot view) | 'candlestick'
   const [activeAsset, setActiveAsset] = useState('gold');
-  const [activeInterval, setActiveInterval] = useState('15m');
+  const [activeInterval, setActiveInterval] = useState('5m');
   const [currentPrice, setCurrentPrice] = useState(2748.50);
   const [priceChange, setPriceChange] = useState({ diff: 0, pct: 0 });
   const [setupPlan, setSetupPlan] = useState(null);
   const [showSetupHud, setShowSetupHud] = useState(true);
+  const [showFootprintOverlay, setShowFootprintOverlay] = useState(true);
+  const [footprint, setFootprint] = useState(null);
   const [isLoading, setIsLoading] = useState(false);
 
   // Fetch chart candle data (up to 350 historical candles for deep scroll)
@@ -35,7 +42,9 @@ export default function ChartViewport({ matrix }) {
       setIsLoading(true);
       const endpoint = activeAsset === 'gold' 
         ? `/api/gold/chart?interval=${activeInterval}&limit=350`
-        : `/api/dxy/chart?interval=${activeInterval}&limit=350`;
+        : (activeAsset === 'btc'
+            ? `/api/btc/chart?interval=${activeInterval}&limit=350`
+            : `/api/dxy/chart?interval=${activeInterval}&limit=350`);
       
       const res = await fetch(endpoint);
       if (!res.ok) return;
@@ -45,7 +54,7 @@ export default function ChartViewport({ matrix }) {
       if (candles.length > 0 && seriesRef.current) {
         // Format for lightweight-charts
         const formatted = candles.map(c => ({
-          time: Number(c.time),
+          time: Math.floor(Number(c.time)),
           open: Number(c.open),
           high: Number(c.high),
           low: Number(c.low),
@@ -56,13 +65,22 @@ export default function ChartViewport({ matrix }) {
         const unique = [];
         const seen = new Set();
         for (const item of formatted) {
-          if (!seen.has(item.time)) {
+          if (!seen.has(item.time) && !isNaN(item.time) && !isNaN(item.close)) {
             seen.add(item.time);
             unique.push(item);
           }
         }
 
-        seriesRef.current.setData(unique);
+        try {
+          if (unique.length > 0 && seriesRef.current) {
+            seriesRef.current.setData(unique);
+            if (chartMode === 'candlestick') {
+              chartRef.current?.timeScale().fitContent();
+            }
+          }
+        } catch (setErr) {
+          console.warn("Chart setData safe guard:", setErr);
+        }
         const last = unique[unique.length - 1];
         if (last) {
           setCurrentPrice(last.close);
@@ -73,8 +91,19 @@ export default function ChartViewport({ matrix }) {
         }
       }
 
+      // Fetch Order Flow Footprint for the active asset
+      const sym = activeAsset === 'gold' ? 'XAUUSDm' : (activeAsset === 'btc' ? 'BTCUSDm' : 'ETHUSDm');
+      const tf = activeInterval === '1m' ? 'M1' : (activeInterval === '5m' ? 'M5' : 'M15');
+      try {
+        const fpRes = await fetch(`/api/orderflow/footprint?symbol=${sym}&timeframe=${tf}&bars=3`);
+        if (fpRes.ok) {
+          const fpData = await fpRes.json();
+          setFootprint(fpData);
+        }
+      } catch (e) {}
+
       // Update institutional setup plan & draw levels on chart
-      if (activeAsset === 'gold' && data.setup_plan && seriesRef.current) {
+      if (data.setup_plan && seriesRef.current) {
         const plan = data.setup_plan;
         setSetupPlan(plan);
 
@@ -225,29 +254,47 @@ export default function ChartViewport({ matrix }) {
     chartRef.current = chart;
     seriesRef.current = candlestickSeries;
 
-    // Resize observer
-    const handleResize = () => {
-      if (chartContainerRef.current) {
-        chart.applyOptions({
-          width: chartContainerRef.current.clientWidth,
-          height: chartContainerRef.current.clientHeight,
-        });
+    // Robust ResizeObserver on chart container
+    const resizeObserver = new ResizeObserver((entries) => {
+      for (const entry of entries) {
+        const { width, height } = entry.contentRect;
+        if (width > 0 && height > 0 && chartRef.current) {
+          chartRef.current.applyOptions({ width, height });
+        }
       }
-    };
+    });
 
-    window.addEventListener('resize', handleResize);
-    handleResize();
+    if (chartContainerRef.current) {
+      resizeObserver.observe(chartContainerRef.current);
+    }
 
     fetchCandles();
 
     const intervalId = setInterval(fetchCandles, 4000);
 
     return () => {
-      window.removeEventListener('resize', handleResize);
+      resizeObserver.disconnect();
       clearInterval(intervalId);
       chart.remove();
     };
   }, [activeAsset, activeInterval]);
+
+  // When switching to candlestick mode, resize and fit candles immediately
+  useEffect(() => {
+    if (chartMode === 'candlestick' && chartRef.current && chartContainerRef.current) {
+      setTimeout(() => {
+        if (chartRef.current && chartContainerRef.current) {
+          const w = chartContainerRef.current.clientWidth;
+          const h = chartContainerRef.current.clientHeight;
+          if (w > 0 && h > 0) {
+            chartRef.current.applyOptions({ width: w, height: h });
+            chartRef.current.timeScale().fitContent();
+          }
+        }
+      }, 50);
+      fetchCandles();
+    }
+  }, [chartMode]);
 
   return (
     <div className="relative flex-1 flex flex-col h-full bg-[#08090d] select-none overflow-hidden">
@@ -272,6 +319,19 @@ export default function ChartViewport({ matrix }) {
             <button
               onClick={() => {
                 sound.playTick();
+                setActiveAsset('btc');
+              }}
+              className={`px-2.5 py-1 rounded text-xs font-semibold tracking-wide transition-all ${
+                activeAsset === 'btc'
+                  ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              BTCUSD (Bitcoin)
+            </button>
+            <button
+              onClick={() => {
+                sound.playTick();
                 setActiveAsset('dxy');
               }}
               className={`px-2.5 py-1 rounded text-xs font-semibold tracking-wide transition-all ${
@@ -281,6 +341,40 @@ export default function ChartViewport({ matrix }) {
               }`}
             >
               DXY (US Dollar)
+            </button>
+          </div>
+
+          <div className="h-4 w-[1px] bg-white/10" />
+
+          {/* Mode Switcher: Footprint Mode (Screenshot view) vs Candlestick */}
+          <div className="flex items-center space-x-1 bg-white/[0.04] p-0.5 rounded-lg border border-white/[0.08]">
+            <button
+              onClick={() => {
+                sound.playTick();
+                setChartMode('footprint');
+              }}
+              className={`px-2.5 py-1 rounded text-xs font-bold flex items-center space-x-1.5 transition-all ${
+                chartMode === 'footprint'
+                  ? 'bg-emerald-500/25 text-emerald-300 border border-emerald-500/50 shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <BarChart3 className="w-3.5 h-3.5 text-emerald-400" />
+              <span>Footprint Mode</span>
+            </button>
+            <button
+              onClick={() => {
+                sound.playTick();
+                setChartMode('candlestick');
+              }}
+              className={`px-2.5 py-1 rounded text-xs font-semibold flex items-center space-x-1.5 transition-all ${
+                chartMode === 'candlestick'
+                  ? 'bg-blue-500/25 text-blue-300 border border-blue-500/50 shadow-sm'
+                  : 'text-slate-400 hover:text-slate-200'
+              }`}
+            >
+              <TrendingUp className="w-3.5 h-3.5 text-blue-400" />
+              <span>Candlestick</span>
             </button>
           </div>
 
@@ -306,8 +400,25 @@ export default function ChartViewport({ matrix }) {
             ))}
           </div>
 
+          {/* Toggle Footprint Chart Overlay */}
+          <button
+            onClick={() => {
+              sound.playTick();
+              setShowFootprintOverlay(!showFootprintOverlay);
+            }}
+            className={`flex items-center space-x-1 text-xs px-2 py-1 rounded border transition-all ${
+              showFootprintOverlay
+                ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40 font-semibold'
+                : 'text-slate-400 hover:text-slate-200 bg-white/[0.02] border-white/[0.05]'
+            }`}
+            title="Toggle Live Order Flow Footprint on Chart"
+          >
+            <BarChart3 className="w-3.5 h-3.5 text-emerald-400" />
+            <span className="hidden md:inline text-[11px]">Footprint Overlay</span>
+          </button>
+
           {/* Toggle Setup HUD visibility */}
-          {activeAsset === 'gold' && setupPlan && (
+          {setupPlan && (
             <button
               onClick={() => {
                 sound.playTick();
@@ -347,9 +458,9 @@ export default function ChartViewport({ matrix }) {
         </div>
       </div>
 
-      {/* Floating Planned Setup Card Overlay (Top-Right of Chart) */}
+      {/* Floating Planned Setup Card Overlay (Top-Right of Chart, Candlestick Mode Only) */}
       <AnimatePresence>
-        {activeAsset === 'gold' && setupPlan && showSetupHud && (
+        {chartMode === 'candlestick' && activeAsset === 'gold' && setupPlan && showSetupHud && (
           <motion.div
             initial={{ opacity: 0, y: -10, scale: 0.98 }}
             animate={{ opacity: 1, y: 0, scale: 1 }}
@@ -366,12 +477,12 @@ export default function ChartViewport({ matrix }) {
                 </span>
               </div>
               <span className={`px-2 py-0.5 rounded text-[10px] font-mono font-bold flex items-center space-x-1 ${
-                setupPlan.status === 'TRIGGERED'
+                setupPlan?.status === 'TRIGGERED'
                   ? 'bg-emerald-500/15 text-emerald-400 border border-emerald-500/30'
                   : 'bg-amber-500/15 text-amber-400 border border-amber-500/30'
               }`}>
                 <span className="w-1.5 h-1.5 rounded-full bg-current animate-pulse" />
-                <span>{setupPlan.status.replace(/_/g, ' ')}</span>
+                <span>{setupPlan?.status ? String(setupPlan.status).replace(/_/g, ' ') : 'MONITORING'}</span>
               </span>
             </div>
 
@@ -436,8 +547,111 @@ export default function ChartViewport({ matrix }) {
         )}
       </AnimatePresence>
 
-      {/* Candlestick Chart Canvas */}
-      <div ref={chartContainerRef} className="w-full flex-1 relative" />
+      {/* Live Order Flow Footprint Floating Chart Overlay (Only in Candlestick Mode) */}
+      <AnimatePresence>
+        {chartMode === 'candlestick' && showFootprintOverlay && footprint && footprint.summary && (
+          <motion.div
+            initial={{ opacity: 0, y: 15 }}
+            animate={{ opacity: 1, y: 0 }}
+            exit={{ opacity: 0, y: 15 }}
+            className="absolute top-14 right-4 z-20 w-72 bg-[#0c0e18]/95 border border-emerald-500/40 rounded-xl p-3 backdrop-blur-xl shadow-2xl text-xs font-mono select-none"
+          >
+            {/* Header */}
+            <div className="flex items-center justify-between border-b border-white/[0.08] pb-2 mb-2">
+              <div className="flex items-center space-x-1.5">
+                <span className="w-2 h-2 rounded-full bg-emerald-400 animate-pulse" />
+                <span className="font-bold text-white tracking-wide text-[11px]">ORDER FLOW FOOTPRINT</span>
+              </div>
+              <span className="text-[9px] px-1.5 py-0.5 rounded bg-emerald-500/20 text-emerald-300 font-bold">
+                {footprint.symbol} • {footprint.timeframe}
+              </span>
+            </div>
+
+            {/* Metrics */}
+            <div className="grid grid-cols-3 gap-1.5 text-center mb-2">
+              <div className="p-1 rounded bg-white/[0.03] border border-white/[0.05]">
+                <div className="text-[8px] text-slate-400 uppercase">Delta</div>
+                <div className={`font-bold text-[11px] ${(footprint.summary.delta || 0) >= 0 ? 'text-emerald-400' : 'text-rose-400'}`}>
+                  {(footprint.summary.delta || 0) >= 0 ? `+${footprint.summary.delta}` : footprint.summary.delta}
+                </div>
+              </div>
+              <div className="p-1 rounded bg-white/[0.03] border border-white/[0.05]">
+                <div className="text-[8px] text-slate-400 uppercase">CVD</div>
+                <div className={`font-bold text-[11px] ${(footprint.summary.cvd || 0) >= 0 ? 'text-cyan-400' : 'text-amber-400'}`}>
+                  {(footprint.summary.cvd || 0) >= 0 ? `+${footprint.summary.cvd}` : footprint.summary.cvd}
+                </div>
+              </div>
+              <div className="p-1 rounded bg-white/[0.03] border border-white/[0.05]">
+                <div className="text-[8px] text-slate-400 uppercase">Bias</div>
+                <div className={`font-bold text-[11px] ${footprint.summary.bias === 'BUY' ? 'text-emerald-400' : (footprint.summary.bias === 'SELL' ? 'text-rose-400' : 'text-slate-300')}`}>
+                  {footprint.summary.bias || 'NEUTRAL'}
+                </div>
+              </div>
+            </div>
+
+            {/* Latest Bar Ladder Preview */}
+            {(() => {
+              const latestBar = footprint.footprint_bars && footprint.footprint_bars.length > 0 
+                ? footprint.footprint_bars[footprint.footprint_bars.length - 1] 
+                : null;
+              const levels = latestBar && Array.isArray(latestBar.levels) ? latestBar.levels : [];
+              if (levels.length === 0) return null;
+
+              return (
+                <div className="space-y-1 bg-black/40 p-2 rounded-lg border border-white/[0.05] text-[10px]">
+                  <div className="flex justify-between text-slate-400 text-[8px] uppercase px-1 border-b border-white/[0.06] pb-1 font-semibold">
+                    <span>Bid (Sell)</span>
+                    <span className="font-bold text-amber-300">Price (POC)</span>
+                    <span>Ask (Buy)</span>
+                  </div>
+                  {levels.slice(-5).reverse().map((lvl, idx) => (
+                    <div
+                      key={idx}
+                      className={`flex justify-between items-center px-1.5 py-0.5 rounded ${
+                        lvl.is_poc
+                          ? 'bg-amber-400/25 border border-amber-400/70 font-bold text-amber-200'
+                          : (lvl.imbalance === 'BUY' ? 'bg-emerald-500/15 text-emerald-300' : (lvl.imbalance === 'SELL' ? 'bg-rose-500/15 text-rose-300' : 'text-slate-300'))
+                      }`}
+                    >
+                      <span className="w-12 text-left">{lvl.bid}</span>
+                      <span className="text-center font-medium">{lvl.is_poc ? `★ ${lvl.price}` : lvl.price}</span>
+                      <span className="w-12 text-right">{lvl.ask}</span>
+                    </div>
+                  ))}
+                </div>
+              );
+            })()}
+          </motion.div>
+        )}
+      </AnimatePresence>
+
+      {/* Main Chart Viewport: Persistent DOM so both views stay loaded without layout collapse */}
+      <div className="flex-1 w-full relative min-h-0 overflow-hidden bg-[#000000]">
+        {/* Candlestick TradingView Lightweight Chart View */}
+        <div 
+          ref={chartContainerRef} 
+          className="absolute inset-0 w-full h-full" 
+          style={{ 
+            visibility: chartMode === 'candlestick' ? 'visible' : 'hidden',
+            pointerEvents: chartMode === 'candlestick' ? 'auto' : 'none',
+            zIndex: chartMode === 'candlestick' ? 10 : 0
+          }} 
+        />
+
+        {/* Footprint Order Flow Chart View (Matches Screenshot Exact Layout) */}
+        <div 
+          className="absolute inset-0 w-full h-full"
+          style={{ 
+            visibility: chartMode === 'footprint' ? 'visible' : 'hidden',
+            pointerEvents: chartMode === 'footprint' ? 'auto' : 'none',
+            zIndex: chartMode === 'footprint' ? 10 : 0
+          }}
+        >
+          <ErrorBoundary>
+            <FootprintChartCanvas symbol={activeAsset} interval={activeInterval} />
+          </ErrorBoundary>
+        </div>
+      </div>
 
       {/* Watermark Branding */}
       <div className="absolute bottom-4 left-4 pointer-events-none text-[10px] font-mono text-white/[0.06] uppercase tracking-widest font-bold">

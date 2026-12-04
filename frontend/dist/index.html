@@ -9,8 +9,39 @@
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
     <link href="https://fonts.googleapis.com/css2?family=JetBrains+Mono:wght@400;500;600;700&family=Plus+Jakarta+Sans:wght@300;400;500;600;700;800&display=swap" rel="stylesheet">
-    <script type="module" crossorigin src="/assets/index-CoLSBstl.js"></script>
-    <link rel="stylesheet" crossorigin href="/assets/index-Dq7NBAZ4.css">
+    <script>
+      window.addEventListener('error', function(e) {
+        var errInfo = {
+          message: e.message,
+          filename: e.filename,
+          lineno: e.lineno,
+          colno: e.colno,
+          stack: e.error ? e.error.stack : null
+        };
+        try {
+          fetch('/api/client_log', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(errInfo)
+          });
+        } catch (_) {}
+      });
+      window.addEventListener('unhandledrejection', function(e) {
+        var errInfo = {
+          type: 'unhandledrejection',
+          reason: e.reason ? (e.reason.stack || e.reason.message || String(e.reason)) : null
+        };
+        try {
+          fetch('/api/client_log', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify(errInfo)
+          });
+        } catch (_) {}
+      });
+    </script>
+    <script type="module" crossorigin src="/assets/index-C37FLSBB.js"></script>
+    <link rel="stylesheet" crossorigin href="/assets/index-Dsp-6VwQ.css">
   </head>
   <body class="bg-[#090a0f] text-slate-100 font-sans antialiased selection:bg-blue-500/30 selection:text-blue-200 overflow-hidden">
     <div id="root"></div>

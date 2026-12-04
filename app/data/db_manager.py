@@ -2,6 +2,7 @@
 Institutional SQLite Database Manager for Human-Like Trading Desk.
 Handles multi-timeframe OHLCV storage, market metrics, economic calendar,
 decision logging, trade journal, and daily automated backups.
+Upgraded with schema migrations for MAE/MFE, setup_type, session, regime, and magic_number.
 """
 
 import os
@@ -32,7 +33,7 @@ class DatabaseManager:
         return conn
 
     def init_db(self):
-        """Initializes tables for candles, metrics, decisions, and trades."""
+        """Initializes tables and runs automated lightweight column migrations."""
         with self.get_connection() as conn:
             cursor = conn.cursor()
 
@@ -81,7 +82,7 @@ class DatabaseManager:
                 datetime_utc TEXT NOT NULL,
                 currency TEXT NOT NULL,
                 event_name TEXT NOT NULL,
-                impact TEXT NOT NULL, -- HIGH, MEDIUM, LOW
+                impact TEXT NOT NULL,
                 forecast TEXT,
                 previous TEXT,
                 actual TEXT
@@ -96,7 +97,7 @@ class DatabaseManager:
                 datetime_utc TEXT NOT NULL,
                 symbol TEXT NOT NULL,
                 timeframe TEXT NOT NULL,
-                consensus_bias TEXT NOT NULL, -- BUY, SELL, NEUTRAL
+                consensus_bias TEXT NOT NULL,
                 confidence REAL NOT NULL,
                 agreement_count INTEGER NOT NULL,
                 trigger_reason TEXT NOT NULL,
@@ -106,7 +107,7 @@ class DatabaseManager:
                 target_rrr REAL,
                 agent_votes_json TEXT NOT NULL,
                 features_snapshot_json TEXT NOT NULL,
-                risk_status TEXT NOT NULL, -- APPROVED, VETOED
+                risk_status TEXT NOT NULL,
                 risk_reason TEXT,
                 executed INTEGER DEFAULT 0
             )
@@ -130,12 +131,36 @@ class DatabaseManager:
                 profit REAL DEFAULT 0.0,
                 realized_r REAL DEFAULT 0.0,
                 slippage REAL DEFAULT 0.0,
-                status TEXT NOT NULL, -- OPEN, CLOSED_TP, CLOSED_SL, CLOSED_BE, CLOSED_MANUAL, KILLED
+                status TEXT NOT NULL,
                 close_reason TEXT,
+                setup_type TEXT,
+                session TEXT,
+                regime TEXT,
+                spread_at_entry REAL DEFAULT 0.0,
+                mae REAL DEFAULT 0.0,
+                mfe REAL DEFAULT 0.0,
+                magic_number INTEGER DEFAULT 0,
                 FOREIGN KEY (decision_id) REFERENCES decisions (id)
             )
             """)
             cursor.execute("CREATE INDEX IF NOT EXISTS idx_trades_sym ON trades (symbol, open_time DESC)")
+
+            # Lightweight automatic column migration for existing databases
+            cursor.execute("PRAGMA table_info(trades)")
+            existing_cols = {row["name"] for row in cursor.fetchall()}
+            needed_cols = {
+                "setup_type": "TEXT",
+                "session": "TEXT",
+                "regime": "TEXT",
+                "spread_at_entry": "REAL DEFAULT 0.0",
+                "mae": "REAL DEFAULT 0.0",
+                "mfe": "REAL DEFAULT 0.0",
+                "magic_number": "INTEGER DEFAULT 0"
+            }
+            for col, col_type in needed_cols.items():
+                if col not in existing_cols:
+                    cursor.execute(f"ALTER TABLE trades ADD COLUMN {col} {col_type}")
+
             conn.commit()
 
     def store_candles(self, symbol: str, timeframe: str, candles: List[Dict[str, Any]]) -> int:
@@ -182,7 +207,7 @@ class DatabaseManager:
             return df
 
     def record_decision(self, decision: Dict[str, Any]) -> int:
-        """Logs a pre-trade decision with full specialist debate and features snapshot."""
+        """Logs a pre-trade decision with full audit and features snapshot."""
         now = datetime.now(timezone.utc)
         ts = int(now.timestamp())
         now_str = now.strftime("%Y-%m-%d %H:%M:%S")
@@ -225,8 +250,9 @@ class DatabaseManager:
             cursor.execute("""
             INSERT OR REPLACE INTO trades (
                 ticket, decision_id, symbol, side, volume, entry_price,
-                stop_loss, take_profit, open_time, status, slippage
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                stop_loss, take_profit, open_time, status, slippage,
+                setup_type, session, regime, spread_at_entry, mae, mfe, magic_number
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """, (
                 int(trade["ticket"]),
                 trade.get("decision_id"),
@@ -238,30 +264,85 @@ class DatabaseManager:
                 float(trade["take_profit"]),
                 trade.get("open_time", datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")),
                 "OPEN",
-                float(trade.get("slippage", 0.0))
+                float(trade.get("slippage", 0.0)),
+                trade.get("setup_type", "UNKNOWN"),
+                trade.get("session", "UNKNOWN"),
+                trade.get("regime", "UNKNOWN"),
+                float(trade.get("spread_at_entry", 0.0)),
+                float(trade.get("mae", 0.0)),
+                float(trade.get("mfe", 0.0)),
+                int(trade.get("magic_number", 0))
             ))
             conn.commit()
 
-    def record_trade_close(self, ticket: int, close_price: float, profit: float, status: str, close_reason: str):
-        """Updates trade outcome with realized profit and R-multiple."""
+    def update_trade_mae_mfe(self, ticket: int, current_price: float):
+        """Updates Maximum Adverse Excursion (MAE) and Maximum Favorable Excursion (MFE)."""
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT side, entry_price, mae, mfe FROM trades WHERE ticket = ?", (ticket,))
+            row = cursor.fetchone()
+            if not row:
+                return
+
+            side = row["side"]
+            entry = float(row["entry_price"])
+            cur_mae = float(row["mae"] or 0.0)
+            cur_mfe = float(row["mfe"] or 0.0)
+
+            if side == "BUY":
+                favorable = max(0.0, current_price - entry)
+                adverse = max(0.0, entry - current_price)
+            else:
+                favorable = max(0.0, entry - current_price)
+                adverse = max(0.0, current_price - entry)
+
+            new_mfe = max(cur_mfe, favorable)
+            new_mae = max(cur_mae, adverse)
+
+            cursor.execute("UPDATE trades SET mae = ?, mfe = ? WHERE ticket = ?", (new_mae, new_mfe, ticket))
+            conn.commit()
+
+    def get_open_trades(self) -> List[Dict[str, Any]]:
+        """Returns all trades currently marked OPEN in SQLite."""
+        with self.get_connection() as conn:
+            cursor = conn.cursor()
+            cursor.execute("SELECT * FROM trades WHERE status = 'OPEN' ORDER BY open_time DESC")
+            return [dict(row) for row in cursor.fetchall()]
+
+    def record_trade_close(
+        self,
+        ticket: int,
+        close_price: float,
+        profit: float,
+        status: str,
+        close_reason: str,
+        mae: Optional[float] = None,
+        mfe: Optional[float] = None
+    ):
+        """Updates trade outcome with realized profit, R-multiple, and final MAE/MFE."""
         now_str = datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
         with self.get_connection() as conn:
             cursor = conn.cursor()
-            # Fetch entry & SL to compute realized R
-            cursor.execute("SELECT side, entry_price, stop_loss FROM trades WHERE ticket = ?", (ticket,))
+            cursor.execute("SELECT side, entry_price, stop_loss, mae, mfe FROM trades WHERE ticket = ?", (ticket,))
             row = cursor.fetchone()
             realized_r = 0.0
+            cur_mae = float(row["mae"] or 0.0) if row else 0.0
+            cur_mfe = float(row["mfe"] or 0.0) if row else 0.0
+
             if row and row["stop_loss"] and row["entry_price"]:
                 risk_distance = abs(row["entry_price"] - row["stop_loss"])
                 if risk_distance > 0:
                     gain = (close_price - row["entry_price"]) if row["side"] == "BUY" else (row["entry_price"] - close_price)
                     realized_r = round(gain / risk_distance, 2)
 
+            final_mae = cur_mae if mae is None else max(cur_mae, mae)
+            final_mfe = cur_mfe if mfe is None else max(cur_mfe, mfe)
+
             cursor.execute("""
             UPDATE trades
-            SET close_time = ?, close_price = ?, profit = ?, realized_r = ?, status = ?, close_reason = ?
+            SET close_time = ?, close_price = ?, profit = ?, realized_r = ?, status = ?, close_reason = ?, mae = ?, mfe = ?
             WHERE ticket = ?
-            """, (now_str, float(close_price), float(profit), realized_r, status, close_reason, ticket))
+            """, (now_str, float(close_price), float(profit), realized_r, status, close_reason, final_mae, final_mfe, ticket))
             conn.commit()
 
     def backup_database(self) -> str:

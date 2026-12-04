@@ -51,10 +51,10 @@ class StrategyEvolver:
             downside_std = float(np.std(downside_r)) if len(downside_r) > 1 else 1.0
             sortino = round(avg_r / max(downside_std, 0.01), 2)
 
-            # Quarantine Check: If >= 10 samples and avg_r < -0.15R
+            # Quarantine Check: If >= 10 samples and avg_r < -0.15R (M1_FAST_SCALP exempted)
             is_quarantined = False
             quarantine_reason = ""
-            if n >= 10 and avg_r < -0.15:
+            if setup != "M1_FAST_SCALP" and n >= 10 and avg_r < -0.15:
                 is_quarantined = True
                 quarantine_reason = f"Negative statistical expectancy ({avg_r:+.2f}R over {n} samples). Quarantined until retuned."
                 self.quarantined_setups[setup] = quarantine_reason

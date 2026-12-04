@@ -5,12 +5,15 @@ import PositionsBar from './components/PositionsBar';
 import AgentDrawer from './components/AgentDrawer';
 import DecisionDeskDrawer from './components/DecisionDeskDrawer';
 import TelemetryDrawer from './components/TelemetryDrawer';
+import OrderFlowFootprintDrawer from './components/OrderFlowFootprintDrawer';
+import ErrorBoundary from './components/ErrorBoundary';
 import { sound } from './utils/audio';
 
 export default function App() {
   const [telemetry, setTelemetry] = useState(null);
   const [isAgentsOpen, setIsAgentsOpen] = useState(false);
   const [isDeskOpen, setIsDeskOpen] = useState(false);
+  const [isFootprintOpen, setIsFootprintOpen] = useState(false);
   const [isTelemetryOpen, setIsTelemetryOpen] = useState(false);
   const [muted, setMuted] = useState(false);
 
@@ -97,6 +100,7 @@ export default function App() {
         telemetry={telemetry}
         onOpenAgents={() => setIsAgentsOpen(true)}
         onOpenDesk={() => setIsDeskOpen(true)}
+        onOpenFootprint={() => setIsFootprintOpen(true)}
         onOpenTelemetry={() => setIsTelemetryOpen(true)}
         onToggleSupervisor={handleToggleSupervisor}
         onPanicFlat={handlePanicFlat}
@@ -106,7 +110,9 @@ export default function App() {
 
       {/* Main Trading Viewport (Chart-First) */}
       <main className="flex-1 flex flex-col min-h-0 relative">
-        <ChartViewport matrix={telemetry?.market_matrix} />
+        <ErrorBoundary>
+          <ChartViewport matrix={telemetry?.market_matrix} />
+        </ErrorBoundary>
       </main>
 
       {/* Persistent Bottom Execution & Positions Bar */}
@@ -127,6 +133,11 @@ export default function App() {
         isOpen={isDeskOpen}
         onClose={() => setIsDeskOpen(false)}
         telemetry={telemetry}
+      />
+
+      <OrderFlowFootprintDrawer
+        isOpen={isFootprintOpen}
+        onClose={() => setIsFootprintOpen(false)}
       />
 
       <TelemetryDrawer

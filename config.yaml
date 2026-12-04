@@ -1,0 +1,331 @@
+# ============================================================================
+# AI Engine — Disciplined XAUUSDm Scalp & Intraday Trading Configuration
+# Every threshold is here. No magic numbers in code.
+# ============================================================================
+
+# ---------------------------------------------------------------------------
+# GENERAL
+# ---------------------------------------------------------------------------
+general:
+  symbol: "XAUUSDm"
+  mode: "live"                   # "demo" or "live" — demo blocks real orders
+  poll_interval_seconds: 2.0     # Fast 2.0s scalping loop
+  log_level: "INFO"
+
+# ---------------------------------------------------------------------------
+# DYNAMIC VIRTUAL SCALPING (NO FIXED SL / TP ON BROKER)
+# ---------------------------------------------------------------------------
+scalp_engine:
+  use_virtual_sl_tp: false       # Disabled: Always place REAL broker SL & TP on MT5 (eliminates virtual early-close bleed)
+  allow_m1_fast_scalp_gold: false # Disabled on Gold
+  enforce_virtual_sl: true       # Safety guard for any legacy/manual 0-SL position
+  target_profit_pips: 18.0       # Target 18 pips ($1.80 price move on Gold)
+  min_close_profit_usd: 1.60     # Min net profit ($1.60+ on 0.01 lot Gold) to bank
+  crypto_min_close_profit_usd: 0.30 # Min net profit ($0.30+ on 0.01 lot BTC/ETH) to bank
+  max_profit_run_pips: 30.0      # Trail runner up to 30 pips
+  trail_giveback_pct: 0.25       # Close if peak profit drops by 25%
+  catastrophic_loss_usd: 4.50    # Emergency stop: strictly cut if loss exceeds $4.50
+  instant_reentry_cooldown_sec: 60 # Cooldown seconds after profit bank before re-entry
+  m1_cooldown_bars: 5            # Must wait at least 5 closed M1 candles between entries
+  require_pullback_validation: true # Requires actual micro-pullback before M1 momentum trigger
+
+# ---------------------------------------------------------------------------
+# CRYPTO FALLBACK (Dynamic fallback to BTC & ETH when Gold is OFF / Closed)
+# ---------------------------------------------------------------------------
+crypto_fallback:
+  enabled: true
+  symbols:
+    - "BTCUSDm"                  # Focus on profitable BTC + Gold only (ETHUSDm paused during recovery)
+  trade_24_7: true               # Allows 24/7 trading during weekends & off-Gold hours
+  max_lot: 0.02                  # Hard cap on crypto lot size for micro accounts (< $500)
+  max_spread:
+    BTCUSDm: 35.0                # USD max spread for BTC
+    ETHUSDm: 3.5                 # USD max spread for ETH
+  contract_sizes:
+    BTCUSDm: 1.0
+    ETHUSDm: 1.0
+
+# ---------------------------------------------------------------------------
+# SESSIONS (UTC times) — Only trade during these windows
+# ---------------------------------------------------------------------------
+sessions:
+  allowed:
+    - name: "Asia"
+      start: "00:00"
+      end: "08:00"
+    - name: "London"
+      start: "08:00"
+      end: "13:30"
+    - name: "NY_Full"
+      start: "13:30"
+      end: "21:45"
+  no_trade_friday_after_utc: "20:00"   # No new trades last hour of Friday
+  auto_flatten_friday_metals: true    # Auto-close open Gold/Metals positions before Friday weekend close
+  friday_flatten_time_utc: "21:30"     # Execute auto-flatten at this UTC time on Friday
+  rollover_blackout_start_utc: "21:45" # Broker rollover window start
+  rollover_blackout_end_utc: "22:15"   # Broker rollover window end
+
+# ---------------------------------------------------------------------------
+# SPREAD FILTER
+# ---------------------------------------------------------------------------
+spread:
+  max_absolute: 0.45             # Hard ceiling in price units (Gold pips)
+  max_relative_to_avg: 1.5       # Max ratio vs rolling 1h average spread
+  rolling_avg_window_minutes: 60
+  abnormal_multiplier: 2.0       # Spread considered abnormal above this × avg (blocks SL mods)
+
+# ---------------------------------------------------------------------------
+# NEWS BLACKOUT
+# ---------------------------------------------------------------------------
+news:
+  blackout_before_minutes: 30
+  blackout_after_minutes: 15
+  auto_fetch_forexfactory: true
+  refresh_interval_hours: 6
+  # Manual high-impact event list (UTC). Add events as needed.
+  # Format: "YYYY-MM-DD HH:MM" or use an external calendar source.
+  high_impact_events: []
+
+# ---------------------------------------------------------------------------
+# DAILY RISK LIMITS
+# ---------------------------------------------------------------------------
+daily_limits:
+  bypass_daily_limits: true      # Daily trade count limits disabled: trade whenever valid market setup appears
+  streak_cooldown_even_when_bypassed: true # Brief cooldown after consecutive losses to avoid chop bleed
+  block_same_symbol_opposite_side: true    # Never open BUY and SELL simultaneously on the same symbol
+  max_loss_pct: 2.0              # Hard stop for the day (% of starting equity) - bypassed when bypass_daily_limits=true
+  max_trades_per_day: 40         # Disciplined quality trade cap - bypassed when bypass_daily_limits=true
+  consecutive_loss_pause_minutes: 30
+  consecutive_loss_threshold: 2
+  symbol_cooldown_minutes: 15    # 15m cooldown per symbol after closing a trade (stops rapid-fire overtrading)
+  stop_day_after_consecutive: 5
+  max_open_positions: 2          # Max 2 concurrent positions (1 Gold + 1 BTC)
+  max_open_gold_positions: 1     # Max 1 Gold position at a time (prevents stacked Gold losses)
+  max_open_crypto_positions: 1   # Max 1 per crypto symbol
+  max_open_intraday_positions: 1 # Exactly 1 Intraday trade allowed at a time
+  max_open_scalp_positions: 2    # Up to 2 Scalp trades allowed in parallel
+  max_open_intraday_different_bias: 2
+  correlation_shield_enabled: true # Blocks excessive directional overexposure across Gold+BTC
+  max_same_direction_portfolio: 2  # Allow up to 2 concurrent positions (e.g. 1 Gold + 1 BTC)
+
+# ---------------------------------------------------------------------------
+# REGIME DETECTOR
+# ---------------------------------------------------------------------------
+regime:
+  trend_adx_min: 22              # ADX M15 above this = trending
+  range_adx_max: 18              # ADX M15 below this = ranging
+  ema_slope_lookback: 5          # Bars to measure EMA slope direction
+  skip_atr_min_pct: 0.3          # ATR below this % of 20-period avg = too quiet
+  skip_atr_spike_mult: 3.0       # ATR above this × 20-period avg = spike, skip
+
+# ---------------------------------------------------------------------------
+# STRATEGY LAYER — Setup Requirements
+# ---------------------------------------------------------------------------
+strategy:
+  min_confluences: 3             # Minimum confluences to trigger a trade
+  trade_htf_direction_only: true # Only trade in HTF bias direction
+  allowed_setups:                # HQ Recovery Whitelist: Only data-proven profitable setups execute live
+    - "FVG_MITIGATION"
+    - "BREAKOUT_RETEST"
+
+  # Setup A: Trend Pullback
+  pullback:
+    ema_periods: [20]            # EMA periods to check for pullback
+    rejection_candle_body_ratio: 0.4   # Max body/range ratio for rejection candle
+    use_vwap: true
+
+  # Setup B: Liquidity Sweep Reversal
+  sweep:
+    lookback_bars: 20            # Bars to look back for swing H/L
+    min_sweep_pips: 0.30         # Min distance the wick must exceed the swing
+    require_displacement: true   # Require impulsive displacement after sweep
+
+  # Setup C: Breakout + Retest
+  breakout:
+    retest_tolerance_atr_mult: 0.3  # Retest must come within this × ATR of level
+    min_hold_bars: 2                # Min bars the breakout must hold
+
+  # Timeframe combinations
+  scalp:
+    bias_tf: "M15"
+    setup_tf: "M5"
+    trigger_tf: "M1"
+  intraday:
+    bias_tf: "H1"               # H1 + M15 alignment
+    setup_tf: "M15"
+    trigger_tf: "M5"
+
+# ---------------------------------------------------------------------------
+# STOP LOSS & TARGETS
+# ---------------------------------------------------------------------------
+sl_tp:
+  # SL placement
+  sl_structure_buffer_atr_min: 0.5    # Min ATR buffer beyond structure swing
+  sl_structure_buffer_atr_max: 1.0    # Max ATR buffer beyond structure swing
+  avoid_round_number_buffer: 0.15     # Offset SL from round numbers ($x.00, $x.50)
+  max_sl_distance_atr_mult: 4.5       # Accommodates deep structural swings while avoiding extreme runaway spikes
+  min_sl_vs_spread_mult: 3.0          # SL distance must be > this × spread
+
+  # Min Risk:Reward ratios
+  min_rr_scalp: 1.2                   # Quick-Scalp TP target (locks cash fast)
+  min_rr_intraday: 1.8
+
+  # TP placement
+  tp_default_r_scalp: 1.2            # Default TP at 1.2R for quick scalps
+  tp_default_r_intraday: 2.0         # Default TP at 2.0R for intraday
+  tp_max_r: 3.0                      # Cap TP at 3R
+
+# ---------------------------------------------------------------------------
+# POSITION SIZING
+# ---------------------------------------------------------------------------
+sizing:
+  risk_pct_scalp: 1.25               # % of equity to risk on scalp
+  risk_pct_scalp_max: 2.00           # Max scalp risk %
+  risk_pct_intraday: 1.50            # % of equity to risk on intraday
+  risk_pct_intraday_max: 2.50        # Max intraday risk %
+  intraday_min_lot: 0.02             # Guarantees 0.02 lot for intraday so 50% partial (0.01) is splittable
+  micro_min_lot_max_risk_usd: 4.80   # Calibrated HQ cap: supports Gold FVG_MITIGATION/BREAKOUT ($2.7-$4.6 SL) while blocking wide stops
+  min_lot: 0.01                      # Broker minimum lot
+  lot_step: 0.01                     # Broker lot step
+  max_lot: 10.00                     # Max lot ceiling (crypto is strictly clamped by crypto_fallback.max_lot)
+
+# ---------------------------------------------------------------------------
+# SELF-LEARNING & AUTO-QUARANTINE
+# ---------------------------------------------------------------------------
+learning:
+  enable_auto_quarantine: false      # Disabled to prevent quarantining high-frequency M1 scalps
+  min_samples_for_quarantine: 10
+
+# ---------------------------------------------------------------------------
+# TRADE MANAGER (Breakeven, Trailing, Partials)
+# All triggered on CANDLE CLOSE, never on ticks.
+# ---------------------------------------------------------------------------
+trade_manager:
+  be_trigger_mode: "fvg"              # "fvg" = wait for new Fair Value Gap; "r_multiple" = trigger at +1R
+  be_fvg_min_gap_atr_ratio: 0.10      # Min FVG gap size as fraction of ATR(14)
+  enable_dynamic_trailing: true       # Structural Swing Support protection on M5 candle close (after +1.5R)
+
+  scalp:
+    # Partial close
+    partial_close_at_r: 1.0           # Close 50% at +1R
+    partial_close_pct: 0.50
+    # Break-even
+    be_trigger_r: 1.0                 # Must be at +1R before BE is allowed
+    be_require_structure_candles: 1   # Require N candles closing in favor after +1R
+    be_cushion_method: "cost_covered" # "cost_covered" = entry + spread + commission + buffer
+    be_cushion_buffer: 0.10           # Small additional buffer above cost
+    # Trailing
+    trail_start_r: 1.5               # Start trailing from +1.5R
+    trail_method: "swing"             # "swing" = behind M1/M5 swing
+    trail_atr_buffer: 0.3             # Swing ± this × ATR
+    trail_timeframes: ["M1", "M5"]
+    # Time stop
+    time_stop_no_progress_candles: 12 # Close if no progress in N M1/M5 candles
+    time_stop_timeframe: "M5"
+
+  intraday:
+    # Intraday Milestone Progress Management:
+    be_trigger_pct_of_tp: 0.50        # Move SL to BE at 50% progress to TP
+    partial_close_pct_of_tp: 0.80     # Book partial profit at 80% progress to TP
+    partial_close_pct: 0.50           # Book 50% partial volume (leaves 0.01 runner)
+    disable_trailing_after_partial: true # No trailing after 80%; risk-free runner waits for full TP
+    be_cushion_method: "cost_covered" # entry + spread + commission + buffer
+    be_cushion_buffer: 0.15
+    # Legacy fallbacks
+    be_trigger_r: 1.2
+    partial_close_at_r: 1.8
+    trail_start_r: 2.5
+    trail_method: "swing"
+    trail_atr_buffer: 0.5
+    trail_chandelier_mult: 2.5
+    trail_timeframes: ["M15"]
+    time_stop_no_progress_candles: 15
+    time_stop_timeframe: "M15"
+
+  # Universal rules
+  never_move_sl_before_r: 1.0        # SL only moves after this R
+  sl_only_in_profit_direction: true   # SL never moves against trade
+  no_sl_modify_abnormal_spread: true  # Block SL mods when spread is abnormal
+  close_before_rollover: true         # Close/protect all before rollover
+  close_before_high_impact_news: true
+
+# ---------------------------------------------------------------------------
+# EXECUTION
+# ---------------------------------------------------------------------------
+execution:
+  max_retry_attempts: 3
+  retry_backoff_seconds: [0.5, 1.0, 2.0]
+  max_slippage_points: 15             # Max deviation in points
+  verify_sl_tp_after_fill: true
+  use_limit_orders_for_pullback: true # Places pending Limit orders at key levels instead of chasing market
+  pending_order_expiry_bars: 6        # Cancel pending limit order if not filled in 6 bars
+  magic_number_base: 202611          # Base magic; setup type adds offset
+  magic_offsets:
+    scalp_pullback: 1
+    scalp_sweep: 2
+    scalp_breakout: 3
+    scalp_breakout_retest: 3
+    scalp_mitigation: 4
+    scalp_fvg_mitigation: 4
+    intraday_pullback: 11
+    intraday_sweep: 12
+    intraday_breakout: 13
+    intraday_breakout_retest: 13
+    intraday_mitigation: 14
+    intraday_fvg_mitigation: 14
+
+# ---------------------------------------------------------------------------
+# SESSION-ADAPTIVE ROUTING (Empirical Edge Matrix)
+# ---------------------------------------------------------------------------
+session_adaptive:
+  enabled: true
+  gold_london: ["LIQUIDITY_SWEEP", "MTF_SCALP_PIPELINE", "TREND_PULLBACK"]
+  gold_ny_overlap: ["MTF_SCALP_PIPELINE", "BREAKOUT_RETEST", "TREND_PULLBACK"]
+  gold_asia: ["BREAKOUT_RETEST", "MTF_SCALP_PIPELINE", "FVG_MITIGATION"]
+  crypto_asia: ["FVG_MITIGATION", "MTF_SCALP_PIPELINE", "BREAKOUT_RETEST"]
+  crypto_ny_overlap: ["BREAKOUT_RETEST", "MTF_SCALP_PIPELINE", "LIQUIDITY_SWEEP"]
+  crypto_london: ["MTF_SCALP_PIPELINE", "LIQUIDITY_SWEEP"]
+
+# ---------------------------------------------------------------------------
+# GEMINI BRAIN
+# ---------------------------------------------------------------------------
+gemini:
+  model: "gemini-3.5-flash-lite"
+  fallback_models: ["gemini-3.5-flash", "gemini-3.6-flash", "gemini-3.7-flash"]
+  supervise_trade_management: false   # Deterministic 0ms SL/BE protection; reserve Gemini quota for entry setups
+  temperature: 0.1
+  max_output_tokens: 1024
+  min_confidence: 60                  # Reject proposals below this confidence %
+  timeout_seconds: 6
+  # Structured output schema enforced; malformed = no trade
+
+# ---------------------------------------------------------------------------
+# CIRCUIT BREAKER
+# ---------------------------------------------------------------------------
+circuit_breaker:
+  kill_switch_drawdown_pct: 35.0     # Emergency halt at 35% drawdown from peak (calibrated for micro scalp accounts)
+  stepdown_drawdown_pct: 10.0        # Halve risk at 10% drawdown
+  consecutive_loss_cooldown_seconds: 3600  # 60 min cooldown
+
+# ---------------------------------------------------------------------------
+# JOURNAL & ANALYTICS
+# ---------------------------------------------------------------------------
+journal:
+  db_path: "data/trading_desk.db"
+  backup_dir: "backups/"
+  daily_report_hour_utc: 22          # Send daily report at this UTC hour
+  mae_mfe_tracking: true
+  export_csv_on_demand: true
+
+# ---------------------------------------------------------------------------
+# TELEGRAM
+# ---------------------------------------------------------------------------
+telegram:
+  # Token and chat_id read from env vars: TELEGRAM_TOKEN, TELEGRAM_CHAT_ID
+  dedup_cooldown_seconds: 300
+  alert_on_entry: true
+  alert_on_partial: true
+  alert_on_be_move: true
+  alert_on_exit: true
+  alert_on_veto: true
+  alert_on_daily_summary: true

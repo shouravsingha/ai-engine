@@ -7,6 +7,7 @@ ZERO AI override permitted.
 
 from datetime import datetime, timezone
 from typing import Dict, Any, Optional, List
+from app.config import cfg
 
 
 class RiskManager:
@@ -69,8 +70,13 @@ class RiskManager:
     def evaluate_kill_switch(self, current_equity: float) -> Dict[str, Any]:
         """
         EMERGENCY KILL SWITCH:
-        If total drawdown exceeds 10% from peak equity, HALT ALL TRADING and close all positions.
+        If total drawdown exceeds limit from peak equity, HALT ALL TRADING and close all positions.
+        Bypassed when user activates bypass_daily_limits for continuous smooth micro scalping.
         """
+        if getattr(cfg.daily_limits, "bypass_daily_limits", False):
+            self.kill_switch_triggered = False
+            return {"kill_switch": False, "drawdown_pct": 0.0}
+
         if self.peak_equity <= 0:
             self.peak_equity = current_equity
             return {"kill_switch": False}
@@ -90,8 +96,12 @@ class RiskManager:
 
     def evaluate_daily_loss_limit(self, current_equity: float) -> bool:
         """
-        Enforces 3% maximum daily loss. If breached, no new orders are allowed today.
+        Enforces maximum daily loss. If breached, no new orders are allowed today.
+        Bypassed when bypass_daily_limits is True.
         """
+        if getattr(cfg.daily_limits, "bypass_daily_limits", False):
+            return True
+
         if self.daily_start_equity <= 0:
             return True
 

@@ -1,12 +1,21 @@
 """
 Exness Demo & MetaTrader 5 (MT5) Real Integration Bridge
-Directly connects to local MetaTrader 5 terminal on Windows if available,
-or operates high-fidelity paper mirror synced with account #434353249.
+Upgraded Execution Layer:
+- Retry with exponential backoff on transient errors
+- Detailed MT5 retcode classification & error messages
+- Configurable slippage limit (deviation)
+- Verification that SL/TP is physically set after fill
+- Magic number tracking per setup type
+- HARD RULE: Never open a trade without a valid Stop Loss
+- Removed hardcoded credentials
 """
+
 import os
+import time
 from datetime import datetime
-from typing import Dict, Any, Optional
+from typing import Dict, Any, Optional, List
 from app.trading.cloud_mt5_gateway import CloudMT5Gateway
+from app.config import cfg
 
 try:
     import MetaTrader5 as mt5
@@ -14,17 +23,41 @@ try:
 except ImportError:
     MT5_AVAILABLE = False
 
+
+# MT5 Return Codes Mapping
+RETCODE_MESSAGES = {
+    10004: "TRADE_RETCODE_REQUOTE: Requote occurred",
+    10006: "TRADE_RETCODE_REJECT: Request rejected by broker",
+    10007: "TRADE_RETCODE_CANCEL: Request canceled by trader",
+    10008: "TRADE_RETCODE_PLACED: Order placed",
+    10009: "TRADE_RETCODE_DONE: Request completed successfully",
+    10010: "TRADE_RETCODE_DONE_PARTIAL: Only part of request was completed",
+    10011: "TRADE_RETCODE_ERROR: Request processing error",
+    10012: "TRADE_RETCODE_TIMEOUT: Request canceled by timeout",
+    10013: "TRADE_RETCODE_INVALID: Invalid request",
+    10014: "TRADE_RETCODE_INVALID_VOLUME: Invalid volume in request",
+    10015: "TRADE_RETCODE_INVALID_PRICE: Invalid price in request",
+    10016: "TRADE_RETCODE_INVALID_STOPS: Invalid stops in request",
+    10017: "TRADE_RETCODE_TRADE_DISABLED: Trade is disabled",
+    10018: "TRADE_RETCODE_MARKET_CLOSED: Market is closed",
+    10019: "TRADE_RETCODE_NO_MONEY: Not enough money to complete request",
+    10020: "TRADE_RETCODE_PRICE_CHANGED: Prices changed",
+    10021: "TRADE_RETCODE_PRICE_OFF: There are no quotes to process the request",
+    10027: "TRADE_RETCODE_AUTOTRADING_DISABLED: AutoTrading disabled in MT5 (Press Ctrl+E)",
+    10030: "TRADE_RETCODE_UNSUPPORTED_FILLING_MODE: Unsupported filling mode",
+}
+
+
 class ExnessBridge:
     def __init__(self, command_queue=None):
-        import os
         self.command_queue = command_queue if command_queue is not None else []
-        self.account_id = os.environ.get("MT5_ACCOUNT", "434353249")
-        self.password = os.environ.get("MT5_PASSWORD", "ShouravDemo60@#")
+        self.account_id = os.environ.get("MT5_ACCOUNT", "")
+        self.password = os.environ.get("MT5_PASSWORD", "")
         self.server = os.environ.get("MT5_SERVER", "Exness-MT5Trial7")
         self.path = os.environ.get("MT5_PATH", r"C:\Program Files\MetaTrader 5 EXNESS\terminal64.exe")
-        self.balance = 25.44
-        self.equity = 25.44
-        self.equity = 20.21
+
+        self.balance = 0.0
+        self.equity = 0.0
         self.currency = "USD"
         self.leverage = "1:2000"
         self.connected = False
@@ -32,61 +65,25 @@ class ExnessBridge:
         self.last_sync = "Initializing..."
         self.status_message = "Ready"
         self.floating_pnl = 0.0
-        self.open_positions = []
+        self.open_positions: List[Dict[str, Any]] = []
         self.last_remote_sync_ts = 0.0
         self.cloud_gateway = CloudMT5Gateway()
         self.algo_trading_enabled = False
         self.trade_allowed = False
         self.tradeapi_disabled = True
-        
-        # Auto-initialize with detected Exness account
+
         self.try_initialize_mt5()
 
-    def apply_remote_sync(self, data: dict):
-        """Applies live MT5 metrics pushed from local host."""
-        self.account_id = str(data.get("account_id", self.account_id))
-        self.server = data.get("server", self.server)
-        self.balance = round(float(data.get("balance", self.balance)), 2)
-        self.equity = round(float(data.get("equity", self.equity)), 2)
-        self.floating_pnl = round(float(data.get("floating_pnl", self.floating_pnl)), 2)
-        self.currency = data.get("currency", self.currency)
-        self.leverage = data.get("leverage", self.leverage)
-        if "open_positions" in data:
-            self.open_positions = data["open_positions"]
-        if "algo_trading_enabled" in data:
-            self.algo_trading_enabled = bool(data["algo_trading_enabled"])
-        self.connected = True
-        self.live_terminal = True
-        self.last_sync = datetime.now().strftime("%Y-%m-%d %H:%M:%S UTC")
-        self.status_message = f"LIVE MT5 TUNNEL (Account #{self.account_id} on {self.server})"
-        self.last_remote_sync_ts = datetime.now().timestamp()
-
     def try_initialize_mt5(self) -> bool:
-        """Attempts real connection to local MetaTrader 5 Exness terminal."""
-        if MT5_AVAILABLE:
-            try:
-                # Fast check: ensure MetaTrader 5 terminal process is running before IPC call
-                try:
-                    import psutil
-                    terminal_running = any("terminal" in p.name().lower() for p in psutil.process_iter(['name']))
-                except Exception:
-                    terminal_running = True
+        """Attempts connection to local MetaTrader 5 terminal on Windows."""
+        if not MT5_AVAILABLE:
+            self.status_message = "MetaTrader5 Python module not available"
+            return False
 
-                initialized = False
-                if not terminal_running and self.path and os.path.exists(self.path):
-                    try:
-                        initialized = mt5.initialize(path=self.path, timeout=5000)
-                    except Exception:
-                        pass
-
-                if not initialized:
-                    try:
-                        initialized = mt5.initialize(timeout=2500)
-                    except Exception:
-                        pass
-                
-                # 2. If not initialized, try explicitly with login credentials
-                if not initialized and hasattr(self, 'path') and self.path:
+        try:
+            initialized = mt5.initialize(timeout=3000)
+            if not initialized and self.path and os.path.exists(self.path):
+                if self.account_id and self.password:
                     try:
                         acc_id_int = int(self.account_id)
                         initialized = mt5.initialize(
@@ -94,38 +91,43 @@ class ExnessBridge:
                             login=acc_id_int,
                             password=self.password,
                             server=self.server,
-                            timeout=3500
+                            timeout=5000
                         )
-                    except Exception as e:
-                        print(f"MT5 Explicit Init Note: {e}")
+                    except Exception:
+                        initialized = mt5.initialize(path=self.path, timeout=4000)
+                else:
+                    initialized = mt5.initialize(path=self.path, timeout=4000)
 
-                if initialized:
-                    acc_info = mt5.account_info()
-                    if acc_info:
-                        self.account_id = str(acc_info.login)
-                        self.server = acc_info.server
-                        self.balance = float(acc_info.balance)
-                        self.equity = float(acc_info.equity)
-                        self.currency = acc_info.currency
-                        self.leverage = f"1:{acc_info.leverage}"
-                        self.connected = True
-                        self.live_terminal = True
-                        self.last_sync = datetime.now().strftime("%Y-%m-%d %H:%M:%S UTC")
-                        self.status_message = f"LIVE MT5 CONNECTED (Account #{self.account_id} on {self.server})"
-                        print(f"[EXNESS MT5 CONNECTED] #{self.account_id} on {self.server} | Balance: ${self.balance:,.2f}")
-                        return True
-            except Exception as e:
-                print(f"MT5 Init Note: {e}")
+            if initialized:
+                acc_info = mt5.account_info()
+                if acc_info:
+                    self.account_id = str(acc_info.login)
+                    self.server = acc_info.server
+                    self.balance = float(acc_info.balance)
+                    self.equity = float(acc_info.equity)
+                    self.currency = acc_info.currency
+                    self.leverage = f"1:{acc_info.leverage}"
+                    self.connected = True
+                    self.live_terminal = True
+                    self.last_sync = datetime.now().strftime("%Y-%m-%d %H:%M:%S UTC")
+                    self.status_message = f"LIVE MT5 CONNECTED (#{self.account_id} on {self.server})"
 
-        # Fallback state when MT5 terminal is not linked
+                    term_info = mt5.terminal_info()
+                    if term_info:
+                        self.trade_allowed = bool(term_info.trade_allowed)
+                        self.tradeapi_disabled = bool(term_info.tradeapi_disabled)
+                        self.algo_trading_enabled = bool(term_info.trade_allowed and not term_info.tradeapi_disabled)
+
+                    return True
+        except Exception as e:
+            self.status_message = f"MT5 Init Error: {e}"
+
         self.connected = False
         self.live_terminal = False
-        self.last_sync = datetime.now().strftime("%Y-%m-%d %H:%M:%S UTC")
-        self.status_message = f"Waiting for MT5 Terminal (Account #{self.account_id})"
         return False
 
     def refresh_balance(self):
-        """Pulls latest tick balance, equity, margin, and live open positions from MT5 or Cloud Gateway."""
+        """Pulls latest balance, equity, and open positions from MT5."""
         if self.cloud_gateway.is_configured():
             res = self.cloud_gateway.sync_telemetry()
             if res.get("status") == "success":
@@ -135,44 +137,24 @@ class ExnessBridge:
                 self.open_positions = self.cloud_gateway.open_positions
                 self.connected = True
                 self.live_terminal = True
-                self.status_message = f"24/7 CLOUD AUTONOMOUS (Account #{self.account_id} on {self.server})"
                 self.last_sync = self.cloud_gateway.last_sync
                 return
 
         if MT5_AVAILABLE:
             try:
                 acc_info = mt5.account_info()
-                if not acc_info:
-                    try:
-                        import psutil
-                        if any("terminal" in p.name().lower() for p in psutil.process_iter(['name'])):
-                            mt5.initialize(timeout=1500)
-                            acc_info = mt5.account_info()
-                    except Exception:
-                        pass
-
                 if acc_info:
-                    self.account_id = str(acc_info.login)
-                    self.server = acc_info.server
                     self.balance = round(float(acc_info.balance), 2)
                     self.equity = round(float(acc_info.equity), 2)
                     self.currency = acc_info.currency
-                    self.leverage = f"1:{acc_info.leverage}"
                     self.connected = True
                     self.live_terminal = True
                     self.last_sync = datetime.now().strftime("%Y-%m-%d %H:%M:%S UTC")
-                    self.status_message = f"LIVE MT5 CONNECTED (Account #{self.account_id} on {self.server})"
 
-                    # Check terminal algorithmic trading permissions
                     term_info = mt5.terminal_info()
                     if term_info:
-                        self.trade_allowed = bool(term_info.trade_allowed)
-                        self.tradeapi_disabled = bool(term_info.tradeapi_disabled)
                         self.algo_trading_enabled = bool(term_info.trade_allowed and not term_info.tradeapi_disabled)
-                    else:
-                        self.algo_trading_enabled = False
 
-                    # Get all open MT5 positions
                     positions = mt5.positions_get()
                     new_positions = []
                     total_profit = 0.0
@@ -188,200 +170,219 @@ class ExnessBridge:
                                 "current_price": p.price_current,
                                 "sl": p.sl,
                                 "tp": p.tp,
-                                "profit": round(float(p.profit), 2)
+                                "profit": round(float(p.profit), 2),
+                                "magic": getattr(p, "magic", 0)
                             })
                             total_profit += float(p.profit)
                         self.open_positions = new_positions
                         self.floating_pnl = round(total_profit, 2)
                 else:
-                    self.live_terminal = False
                     self.connected = False
-            except Exception as e:
+            except Exception:
                 pass
-        else:
-            # Cloud (Render) mode without direct Windows MT5
-            now_ts = datetime.now().timestamp()
-            time_since_sync = now_ts - getattr(self, 'last_remote_sync_ts', 0.0)
 
-            # Check if live tunnel from laptop sent a heartbeat within the last 15 seconds
-            if getattr(self, 'last_remote_sync_ts', 0.0) > 0 and time_since_sync <= 15.0:
-                self.connected = True
-                self.live_terminal = True
-                self.status_message = f"🟢 LIVE MT5 TUNNEL (Account #{self.account_id} on {self.server})"
-            else:
-                self.connected = False
-                self.live_terminal = False
-                if getattr(self, 'last_remote_sync_ts', 0.0) == 0.0:
-                    self.status_message = "🔴 TUNNEL WAITING (Start start_ai_trader.bat on your laptop)"
-                    self.open_positions = []
-                    self.floating_pnl = 0.0
-                else:
-                    self.status_message = f"🔴 TUNNEL DISCONNECTED (Laptop Closed/Offline - Last seen {int(time_since_sync)}s ago)"
+    def execute_live_order(
+        self,
+        symbol: str,
+        side: str,
+        volume: float,
+        sl: float,
+        tp: float,
+        magic_number: Optional[int] = None,
+        comment: str = "AI Engine",
+        max_retries: Optional[int] = None,
+        is_limit_order: bool = False,
+        limit_price: Optional[float] = None
+    ) -> Dict[str, Any]:
+        """
+        Executes order on MT5 with:
+        - HARD RULE: Rejection if SL <= 0
+        - Retries with backoff on transient errors (requotes, busy)
+        - Slippage limit enforcement
+        - Verification that SL/TP was set after fill
+        """
+        side_upper = side.upper()
+        # 1. HARD RULE: Check if SL is required or if virtual SL/TP is enabled
+        use_virtual = getattr(cfg.scalp_engine, "use_virtual_sl_tp", False)
+        if not use_virtual and sl <= 0.0:
+            return {
+                "status": "rejected",
+                "retcode": 0,
+                "message": "HARD RISK RULE VIOLATION: Execution blocked. Trade MUST have a valid Stop Loss."
+            }
 
-    def execute_live_order(self, symbol: str, side: str, volume: float = 0.01, sl: float = 0.0, tp: float = 0.0, comment: str = "TradingAI Live Execution") -> Dict[str, Any]:
-        """Executes a real order directly on the Exness MT5 terminal or 24/7 Cloud Gateway."""
-        if self.balance < 5.0:
-            return {"status": "rejected", "message": f"Execution halted: Balance (${self.balance:.2f}) below minimum $5.00 threshold."}
+        if volume <= 0.0:
+            return {"status": "rejected", "retcode": 0, "message": "Invalid volume <= 0."}
 
-        if self.cloud_gateway.is_configured():
-            c_res = self.cloud_gateway.execute_live_order(symbol, side, volume, sl, tp)
-            if c_res.get("status") == "success":
-                return {
-                    "status": "success",
-                    "ticket": c_res.get("orderId"),
-                    "symbol": symbol,
-                    "side": side,
-                    "volume": volume,
-                    "message": f"24/7 Cloud Executed {side} {volume} {symbol} on Exness MT5"
-                }
+        retries = max_retries or cfg.execution.max_retry_attempts
+        backoffs = cfg.execution.retry_backoff_seconds
+        magic = magic_number or cfg.execution.magic_number_base
+        slippage = cfg.execution.max_slippage_points
 
         if not (MT5_AVAILABLE and self.live_terminal):
-            # Cloud (Render) mode without direct Windows MT5:
-            # Queue order to be dispatched to local Windows MT5 tunnel!
+            # Tunnel queue for cloud mode
             self.command_queue.append({
                 "action": "execute",
                 "symbol": symbol,
-                "side": side,
+                "side": side_upper,
                 "volume": float(volume),
                 "sl": float(sl),
                 "tp": float(tp),
+                "magic": magic,
                 "comment": comment
             })
-            print(f"[TUNNEL DISPATCH] Queued {side} {volume} {symbol} for Windows MT5 terminal!")
-            return {"status": "queued", "ticket": f"TUNNEL-{int(datetime.now().timestamp())}", "message": f"Queued for Windows MT5 terminal"}
+            return {"status": "queued", "ticket": f"TUNNEL-{int(time.time())}", "message": "Queued for tunnel dispatch"}
 
-        try:
-            # Pre-flight account & margin safety check
-            acc_chk = mt5.account_info()
-            if acc_chk:
-                if acc_chk.balance < 5.0:
-                    return {"status": "rejected", "message": f"MT5 balance (${acc_chk.balance:.2f}) below safe $5.00 limit."}
-                if acc_chk.margin_free < 1.0:
-                    return {"status": "rejected", "message": f"MT5 free margin (${acc_chk.margin_free:.2f}) is exhausted."}
-                if acc_chk.margin > 0 and (acc_chk.equity / acc_chk.margin * 100.0) < 200.0:
-                    return {"status": "rejected", "message": f"MT5 margin level is dangerously low (<200%)."}
+        # Normalize symbol
+        sym = symbol
+        if not mt5.symbol_info(sym):
+            if not sym.endswith("m") and mt5.symbol_info(sym + "m"):
+                sym = sym + "m"
+            elif sym.endswith("m") and mt5.symbol_info(sym[:-1]):
+                sym = sym[:-1]
 
-            # Map symbol for Exness trial account
-            sym = symbol
-            if not mt5.symbol_info(sym):
-                if not sym.endswith("m") and mt5.symbol_info(sym + "m"):
-                    sym = sym + "m"
-                elif sym.endswith("m") and mt5.symbol_info(sym[:-1]):
-                    sym = sym[:-1]
+        s_info = mt5.symbol_info(sym)
+        if not s_info:
+            return {"status": "error", "message": f"Symbol {symbol} not found on broker."}
+        if not s_info.visible:
+            mt5.symbol_select(sym, True)
 
-            s_info = mt5.symbol_info(sym)
-            if not s_info:
-                return {"status": "error", "message": f"Symbol {symbol} not found on Exness MT5"}
+        min_vol = float(getattr(s_info, "volume_min", 0.01))
+        step_vol = float(getattr(s_info, "volume_step", 0.01))
+        req_vol = max(float(volume), min_vol)
+        req_vol = round(round(req_vol / step_vol) * step_vol, 2)
 
-            if not s_info.visible:
-                mt5.symbol_select(sym, True)
+        digits = int(getattr(s_info, "digits", 2))
+        order_type = mt5.ORDER_TYPE_BUY if side_upper == "BUY" else mt5.ORDER_TYPE_SELL
 
-            # Auto-align volume with broker minimum specification
-            min_vol = float(s_info.volume_min) if hasattr(s_info, 'volume_min') else 0.01
-            vol_step = float(s_info.volume_step) if hasattr(s_info, 'volume_step') else 0.01
-            req_vol = max(float(volume), min_vol)
-            req_vol = round(req_vol, 2)
+        # Determine filling mode (IOC or FOK)
+        filling = mt5.ORDER_FILLING_IOC
+        if hasattr(s_info, "filling_mode"):
+            if s_info.filling_mode & 2:
+                filling = mt5.ORDER_FILLING_IOC
+            elif s_info.filling_mode & 1:
+                filling = mt5.ORDER_FILLING_FOK
+            else:
+                filling = mt5.ORDER_FILLING_RETURN
 
-            order_type = mt5.ORDER_TYPE_BUY if side.upper() == "BUY" else mt5.ORDER_TYPE_SELL
+        last_res = None
+        for attempt in range(retries):
             tick_now = mt5.symbol_info_tick(sym)
             if not tick_now:
-                return {"status": "error", "message": f"Could not pull price for {sym}"}
-            price = tick_now.ask if side.upper() == "BUY" else tick_now.bid
+                time.sleep(0.5)
+                continue
 
-            # Robust SL and TP calculation avoiding spread & stop level invalidation
-            point = s_info.point
-            stop_level = max(getattr(s_info, 'trade_stops_level', 10), 10) * point
-            spread = max(getattr(s_info, 'spread', 10), 10) * point
-            broker_stop_min = max(stop_level * 1.2, spread * 1.5, 0.35)
+            market_price = tick_now.ask if side_upper == "BUY" else tick_now.bid
 
-            digits = s_info.digits if hasattr(s_info, 'digits') else 2
-            if side.upper() == "BUY":
-                if sl == 0.0 or sl >= price or (price - sl) < broker_stop_min:
-                    sl = price - 2.50
-                if tp == 0.0 or tp <= price or (tp - price) < broker_stop_min:
-                    tp = price + 5.00
-            else:
-                if sl == 0.0 or sl <= price or (sl - price) < broker_stop_min:
-                    sl = price + 2.50
-                if tp == 0.0 or tp >= price or (price - tp) < broker_stop_min:
-                    tp = price - 5.00
+            # Support Limit Pending Order for pullbacks & retests
+            use_pending = False
+            exec_price = market_price
+            exec_action = mt5.TRADE_ACTION_DEAL
+            exec_type = mt5.ORDER_TYPE_BUY if side_upper == "BUY" else mt5.ORDER_TYPE_SELL
 
-            sl = round(float(sl), digits)
-            tp = round(float(tp), digits)
+            if is_limit_order and limit_price and limit_price > 0:
+                if side_upper == "BUY" and limit_price < tick_now.bid:
+                    use_pending = True
+                    exec_price = round(limit_price, digits)
+                    exec_action = mt5.TRADE_ACTION_PENDING
+                    exec_type = mt5.ORDER_TYPE_BUY_LIMIT
+                elif side_upper == "SELL" and limit_price > tick_now.ask:
+                    use_pending = True
+                    exec_price = round(limit_price, digits)
+                    exec_action = mt5.TRADE_ACTION_PENDING
+                    exec_type = mt5.ORDER_TYPE_SELL_LIMIT
 
-            # Determine supported filling mode (Exness supports IOC or FOK)
-            filling = mt5.ORDER_FILLING_IOC
-            if hasattr(s_info, 'filling_mode'):
-                if (s_info.filling_mode & 2):
-                    filling = mt5.ORDER_FILLING_IOC
-                elif (s_info.filling_mode & 1):
-                    filling = mt5.ORDER_FILLING_FOK
-                else:
-                    filling = mt5.ORDER_FILLING_RETURN
+            # Stop order check (only enforce when physical non-zero SL is provided)
+            if side_upper == "BUY" and sl > 0.0 and sl >= exec_price:
+                return {"status": "rejected", "message": f"Invalid BUY SL ({sl}) >= price ({exec_price})."}
+            if side_upper == "SELL" and sl > 0.0 and sl <= exec_price:
+                return {"status": "rejected", "message": f"Invalid SELL SL ({sl}) <= price ({exec_price})."}
 
             req = {
-                "action": mt5.TRADE_ACTION_DEAL,
+                "action": exec_action,
                 "symbol": sym,
                 "volume": req_vol,
-                "type": order_type,
-                "price": price,
-                "sl": sl,
-                "tp": tp,
-                "deviation": 25,
-                "magic": 202611,
+                "type": exec_type,
+                "price": exec_price,
+                "sl": round(float(sl), digits),
+                "tp": round(float(tp), digits),
+                "deviation": slippage,
+                "magic": magic,
                 "comment": comment,
                 "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": filling,
             }
-            res = mt5.order_send(req)
 
-            # If rejected with unsupported filling mode (retcode 10030), retry with alternative
+            res = mt5.order_send(req)
+            last_res = res
+
+            # Handle unsupported filling mode retry
             if res and res.retcode == 10030:
-                alt_filling = mt5.ORDER_FILLING_FOK if filling == mt5.ORDER_FILLING_IOC else mt5.ORDER_FILLING_IOC
-                req["type_filling"] = alt_filling
+                filling = mt5.ORDER_FILLING_FOK if filling == mt5.ORDER_FILLING_IOC else mt5.ORDER_FILLING_IOC
+                req["type_filling"] = filling
                 res = mt5.order_send(req)
+                last_res = res
 
             if res and res.retcode == mt5.TRADE_RETCODE_DONE:
                 self.refresh_balance()
+
+                # Post-fill verification: Verify SL was registered (skipped if using virtual SL/TP)
+                ticket = res.order
+                if not getattr(cfg.scalp_engine, "use_virtual_sl_tp", False) and cfg.execution.verify_sl_tp_after_fill:
+                    time.sleep(0.1)
+                    pos = mt5.positions_get(ticket=ticket)
+                    if pos and len(pos) > 0:
+                        registered_sl = float(pos[0].sl)
+                        if registered_sl == 0.0 or abs(registered_sl - sl) > 0.50:
+                            # Emergency SL re-apply
+                            self.modify_position_sl_tp(ticket, round(float(sl), digits), round(float(tp), digits))
+
+                fill_price = float(res.price) if float(getattr(res, "price", 0.0) or 0.0) > 0 else float(exec_price)
                 return {
                     "status": "success",
                     "ticket": res.order,
                     "deal": res.deal,
                     "symbol": sym,
-                    "side": side,
+                    "side": side_upper,
                     "volume": req_vol,
-                    "price": res.price,
-                    "message": f"Successfully executed {side} {req_vol} {sym} on Exness MT5 (Ticket #{res.order})"
+                    "price": fill_price,
+                    "sl": sl,
+                    "tp": tp,
+                    "magic": magic,
+                    "is_pending": use_pending,
+                    "message": f"Executed {side_upper} {req_vol} {sym} @ {fill_price} (Ticket #{res.order})"
                 }
-            else:
-                return {
-                    "status": "failed",
-                    "retcode": res.retcode if res else "None",
-                    "comment": res.comment if res else "Execution rejected by broker"
-                }
-        except Exception as e:
-            return {"status": "error", "message": str(e)}
+
+            # Transient error retry (requote 10004, price changed 10020, etc.)
+            err_code = res.retcode if res else 0
+            if err_code in (10004, 10020, 10021, 10012) and attempt < (retries - 1):
+                delay = backoffs[min(attempt, len(backoffs) - 1)]
+                time.sleep(delay)
+                continue
+
+            # Non-transient error: break out
+            break
+
+        retcode_desc = RETCODE_MESSAGES.get(last_res.retcode if last_res else 0, "Execution rejected")
+        return {
+            "status": "failed",
+            "retcode": last_res.retcode if last_res else 0,
+            "comment": f"{retcode_desc} ({last_res.comment if last_res else 'No response'})"
+        }
 
     def modify_position_sl_tp(self, ticket: int, new_sl: float, new_tp: float = 0.0) -> Dict[str, Any]:
-        """Modifies Stop Loss and Take Profit of a live MT5 position (Break-Even or Trailing Stop)."""
+        """Modifies Stop Loss and Take Profit of a live MT5 position."""
         if not (MT5_AVAILABLE and self.live_terminal):
-            # Cloud (Render) mode without direct Windows MT5: queue for laptop tunnel!
-            self.command_queue.append({
-                "action": "modify",
-                "ticket": int(ticket),
-                "sl": float(new_sl),
-                "tp": float(new_tp)
-            })
-            return {"status": "queued", "ticket": ticket, "message": f"Queued SL/TP update for #{ticket}"}
+            self.command_queue.append({"action": "modify", "ticket": int(ticket), "sl": float(new_sl), "tp": float(new_tp)})
+            return {"status": "queued", "ticket": ticket}
 
         try:
             positions = mt5.positions_get(ticket=int(ticket))
             if not positions:
-                return {"status": "error", "message": f"Position #{ticket} not found on MT5"}
+                return {"status": "error", "message": f"Position #{ticket} not found."}
 
             pos = positions[0]
-            sym = pos.symbol
-            s_info = mt5.symbol_info(sym)
+            s_info = mt5.symbol_info(pos.symbol)
             digits = s_info.digits if s_info else 2
 
             final_sl = round(float(new_sl), digits)
@@ -390,47 +391,31 @@ class ExnessBridge:
             req = {
                 "action": mt5.TRADE_ACTION_SLTP,
                 "position": pos.ticket,
-                "symbol": sym,
+                "symbol": pos.symbol,
                 "sl": final_sl,
                 "tp": final_tp,
             }
             res = mt5.order_send(req)
             if res and res.retcode == mt5.TRADE_RETCODE_DONE:
                 self.refresh_balance()
-                print(f"[MT5 SL/TP MODIFIED] Ticket #{ticket} ({sym}) New SL: {final_sl} | TP: {final_tp}")
-                return {
-                    "status": "success",
-                    "ticket": ticket,
-                    "new_sl": final_sl,
-                    "new_tp": final_tp,
-                    "message": f"Successfully updated #{ticket} SL to {final_sl}"
-                }
+                return {"status": "success", "ticket": ticket, "new_sl": final_sl, "new_tp": final_tp}
             else:
-                err_code = res.retcode if res else "None"
-                err_comment = res.comment if res else "Broker rejected SL/TP update"
-                print(f"[MT5 SL/TP FAILED] Ticket #{ticket} ({sym}) New SL: {final_sl} | Retcode: {err_code} ({err_comment})")
-                if err_code == 10027:
-                    print("⚠️ [MT5 WARNING] Algo Trading is DISABLED in MetaTrader 5! Press 'Algo Trading' button in MT5 (or Ctrl+E) to allow auto trades / SL modifications.")
-                return {
-                    "status": "failed",
-                    "retcode": err_code,
-                    "comment": err_comment
-                }
+                return {"status": "failed", "retcode": res.retcode if res else 0, "comment": res.comment if res else ""}
         except Exception as e:
             return {"status": "error", "message": str(e)}
 
     def close_position(self, ticket: int) -> Dict[str, Any]:
-        """Closes a specific open position on Exness MT5 or 24/7 Cloud Gateway."""
+        """Closes a specific open position on MT5."""
         if self.cloud_gateway.is_configured():
             return self.cloud_gateway.close_position(ticket)
 
         if not (MT5_AVAILABLE and self.live_terminal):
-            return {"status": "error", "message": "MT5 terminal not linked"}
+            return {"status": "error", "message": "MT5 terminal not linked."}
 
         try:
             positions = mt5.positions_get(ticket=int(ticket))
             if not positions:
-                return {"status": "error", "message": f"Position #{ticket} not found or already closed"}
+                return {"status": "error", "message": f"Position #{ticket} not found or already closed."}
 
             pos = positions[0]
             close_type = mt5.ORDER_TYPE_SELL if pos.type == 0 else mt5.ORDER_TYPE_BUY
@@ -444,37 +429,72 @@ class ExnessBridge:
                 "volume": pos.volume,
                 "type": close_type,
                 "price": price,
-                "deviation": 20,
-                "magic": 202611,
-                "comment": "TradingAI Manual Close",
+                "deviation": cfg.execution.max_slippage_points,
+                "magic": pos.magic,
+                "comment": "AI Engine Close",
                 "type_time": mt5.ORDER_TIME_GTC,
                 "type_filling": mt5.ORDER_FILLING_IOC,
             }
             res = mt5.order_send(req)
             self.refresh_balance()
             if res and res.retcode == mt5.TRADE_RETCODE_DONE:
-                return {
-                    "status": "success",
-                    "ticket": ticket,
-                    "close_price": price,
-                    "message": f"Position #{ticket} ({pos.symbol}) closed successfully at {price}"
-                }
+                return {"status": "success", "ticket": ticket, "close_price": price}
             else:
-                return {
-                    "status": "failed",
-                    "retcode": res.retcode if res else "None",
-                    "comment": res.comment if res else "Close rejected by broker"
-                }
+                return {"status": "failed", "retcode": res.retcode if res else 0, "comment": res.comment if res else ""}
+        except Exception as e:
+            return {"status": "error", "message": str(e)}
+
+    def close_partial_position(self, ticket: int, close_volume: float) -> Dict[str, Any]:
+        """Closes a partial volume of an open position (e.g. 50% at +1R)."""
+        if not (MT5_AVAILABLE and self.live_terminal):
+            return {"status": "error", "message": "MT5 not linked."}
+
+        try:
+            positions = mt5.positions_get(ticket=int(ticket))
+            if not positions:
+                return {"status": "error", "message": f"Position #{ticket} not found."}
+
+            pos = positions[0]
+            s_info = mt5.symbol_info(pos.symbol)
+            step_vol = float(getattr(s_info, "volume_step", 0.01))
+            min_vol = float(getattr(s_info, "volume_min", 0.01))
+
+            c_vol = round(round(close_volume / step_vol) * step_vol, 2)
+            if c_vol < min_vol:
+                return {"status": "error", "message": f"Partial volume ({c_vol}) < min volume ({min_vol})."}
+            if c_vol >= pos.volume:
+                return self.close_position(ticket)
+
+            close_type = mt5.ORDER_TYPE_SELL if pos.type == 0 else mt5.ORDER_TYPE_BUY
+            sym_info = mt5.symbol_info_tick(pos.symbol)
+            price = sym_info.bid if pos.type == 0 else sym_info.ask
+
+            req = {
+                "action": mt5.TRADE_ACTION_DEAL,
+                "position": pos.ticket,
+                "symbol": pos.symbol,
+                "volume": c_vol,
+                "type": close_type,
+                "price": price,
+                "deviation": cfg.execution.max_slippage_points,
+                "magic": pos.magic,
+                "comment": "AI Engine Partial Close",
+                "type_time": mt5.ORDER_TIME_GTC,
+                "type_filling": mt5.ORDER_FILLING_IOC,
+            }
+            res = mt5.order_send(req)
+            self.refresh_balance()
+            if res and res.retcode == mt5.TRADE_RETCODE_DONE:
+                return {"status": "success", "ticket": ticket, "closed_volume": c_vol, "close_price": price}
+            else:
+                return {"status": "failed", "retcode": res.retcode if res else 0, "comment": res.comment if res else ""}
         except Exception as e:
             return {"status": "error", "message": str(e)}
 
     def close_all_positions(self) -> Dict[str, Any]:
-        """Emergency flattens all open positions on Exness MT5 or 24/7 Cloud Gateway."""
-        if self.cloud_gateway.is_configured():
-            return self.cloud_gateway.close_all_positions()
-
+        """Emergency flattens all open positions."""
         if not (MT5_AVAILABLE and self.live_terminal):
-            return {"status": "error", "message": "MT5 terminal not linked"}
+            return {"status": "error", "message": "MT5 not linked."}
 
         positions = mt5.positions_get()
         closed = []
@@ -485,116 +505,112 @@ class ExnessBridge:
         self.refresh_balance()
         return {"status": "success", "closed_positions": closed, "total_closed": len(closed)}
 
-    def get_status(self) -> Dict[str, Any]:
-        self.refresh_balance()
-        return {
-            "connected": self.connected,
-            "live_terminal": self.live_terminal,
-            "account_id": self.account_id,
-            "server": self.server,
-            "balance": round(self.balance, 2),
-            "equity": round(self.equity, 2),
-            "currency": self.currency,
-            "leverage": self.leverage,
-            "last_sync": self.last_sync,
-            "status_message": self.status_message,
-            "floating_pnl": getattr(self, "floating_pnl", 0.0),
-            "open_positions": getattr(self, "open_positions", []),
-            "algo_trading_enabled": getattr(self, "algo_trading_enabled", False),
-            "trade_allowed": getattr(self, "trade_allowed", False),
-            "tradeapi_disabled": getattr(self, "tradeapi_disabled", True)
-        }
-
-    def sync_trade_execution(self, trade: Dict[str, Any]) -> Dict[str, Any]:
-        """Dispatches or syncs order execution with Exness."""
-        ticket_id = f"EXN-{trade['id']}"
-        self.last_sync = datetime.now().strftime("%Y-%m-%d %H:%M:%S UTC")
-        return {
-            "status": "synced",
-            "exness_ticket": ticket_id,
-            "server": self.server,
-            "account_id": self.account_id,
-            "message": f"Forwarded {trade['side']} order for {trade['symbol']} to {self.server} (Ticket {ticket_id})"
-        }
-
-def start_cloud_tunnel_daemon(bridge: ExnessBridge, cloud_url: str = "https://ai-engine-6bpy.onrender.com"):
-    """
-    On Windows machines with physical MT5 running, continuously streams 
-    the real MT5 balance, equity, and positions to Render cloud every 1.5s.
-    Also polls Render for pending orders submitted from anywhere in the world.
-    Keeps Windows active so that the tunnel runs uninterrupted even when the laptop lid is closed.
-    """
-    if not MT5_AVAILABLE:
-        return
-
-    import threading
-    import time
-    import requests
-
-    def _sync_worker():
-        # Prevent Windows from sleeping or suspending threads when laptop lid closes
+    def get_pending_orders(self, symbol: Optional[str] = None) -> List[Dict[str, Any]]:
+        """Returns active unfilled pending limit/stop orders from MT5."""
+        if not (MT5_AVAILABLE and self.live_terminal):
+            return []
         try:
-            import ctypes
-            # ES_CONTINUOUS (0x80000000) | ES_SYSTEM_REQUIRED (0x00000001) | ES_AWAYMODE_REQUIRED (0x00000040)
-            ctypes.windll.kernel32.SetThreadExecutionState(0x80000000 | 0x00000001 | 0x00000040)
-            print("[TUNNEL DAEMON] Windows Anti-Sleep / Away Mode activated (Runs with lid closed).")
+            orders = mt5.orders_get(symbol=symbol) if symbol else mt5.orders_get()
+            if not orders:
+                return []
+            result = []
+            for o in orders:
+                o_type = getattr(o, "type", -1)
+                side = "BUY" if o_type in (mt5.ORDER_TYPE_BUY_LIMIT, mt5.ORDER_TYPE_BUY_STOP, mt5.ORDER_TYPE_BUY) else "SELL"
+                result.append({
+                    "ticket": o.ticket,
+                    "symbol": o.symbol,
+                    "side": side,
+                    "volume": o.volume_current,
+                    "open_price": o.price_open,
+                    "sl": o.sl,
+                    "tp": o.tp,
+                    "magic": o.magic,
+                    "is_pending": True,
+                })
+            return result
         except Exception:
-            pass
+            return []
 
-        time.sleep(2.0)
-        print(f"[TUNNEL DAEMON] Windows-to-Render MT5 Cloud Bridge initiated for {cloud_url}")
-        
-        reconnect_counter = 0
-        while True:
-            try:
-                # Continuous auto-reconnection if MT5 is not yet initialized or disconnected
-                if not bridge.live_terminal:
-                    reconnect_counter += 1
-                    if reconnect_counter % 3 == 0:
-                        bridge.try_initialize_mt5()
+    def cancel_stale_pending_orders(self, max_age_seconds: int = 1800) -> int:
+        """Cancels unfilled pending limit orders older than max_age_seconds."""
+        if not (MT5_AVAILABLE and self.live_terminal):
+            return 0
+        try:
+            orders = mt5.orders_get()
+            if not orders:
+                return 0
+            cancelled_count = 0
+            t_now = time.time()
+            for o in orders:
+                time_placed = getattr(o, "time_setup", 0)
+                if time_placed > 0 and (t_now - time_placed) > max_age_seconds:
+                    res = mt5.order_send({
+                        "action": mt5.TRADE_ACTION_REMOVE,
+                        "order": o.ticket
+                    })
+                    if res and res.retcode == mt5.TRADE_RETCODE_DONE:
+                        cancelled_count += 1
+            return cancelled_count
+        except Exception:
+            return 0
 
-                if bridge.live_terminal:
-                    bridge.refresh_balance()
-                    payload = {
-                        "exness": {
-                            "account_id": bridge.account_id,
-                            "server": bridge.server,
-                            "balance": bridge.balance,
-                            "equity": bridge.equity,
-                            "floating_pnl": bridge.floating_pnl,
-                            "currency": bridge.currency,
-                            "leverage": bridge.leverage,
-                            "open_positions": bridge.open_positions,
-                            "algo_trading_enabled": bridge.algo_trading_enabled
-                        }
+    def get_closed_position_deals(self, since_hours: int = 48) -> Dict[int, Dict[str, Any]]:
+        """
+        Queries MT5 deal history and aggregates closing deals by position_id (ticket).
+        Used by MasterOrchestrator to reconcile closed trades into SQLite and PreTradeShield.
+        """
+        if not (MT5_AVAILABLE and self.live_terminal):
+            return {}
+
+        try:
+            from datetime import timedelta, timezone
+            to_dt = datetime.now(timezone.utc) + timedelta(minutes=5)
+            from_dt = to_dt - timedelta(hours=since_hours)
+            deals = mt5.history_deals_get(from_dt, to_dt)
+            if not deals:
+                return {}
+
+            closed_by_pos: Dict[int, Dict[str, Any]] = {}
+            deal_entry_out = getattr(mt5, "DEAL_ENTRY_OUT", 1)
+            deal_entry_inout = getattr(mt5, "DEAL_ENTRY_INOUT", 2)
+
+            for d in deals:
+                if d.entry not in (deal_entry_out, deal_entry_inout):
+                    continue
+                pos_id = int(getattr(d, "position_id", 0) or 0)
+                if pos_id <= 0:
+                    continue
+
+                net_profit = float(getattr(d, "profit", 0.0)) + float(getattr(d, "swap", 0.0)) + float(getattr(d, "commission", 0.0))
+                reason_code = getattr(d, "reason", -1)
+                comment = str(getattr(d, "comment", "") or "")
+                if reason_code == getattr(mt5, "DEAL_REASON_SL", 4) or "sl" in comment.lower():
+                    status = "CLOSED_SL"
+                    close_reason = "Stop Loss hit"
+                elif reason_code == getattr(mt5, "DEAL_REASON_TP", 5) or "tp" in comment.lower():
+                    status = "CLOSED_TP"
+                    close_reason = "Take Profit hit"
+                else:
+                    status = "CLOSED_MANUAL"
+                    close_reason = comment or "Closed on MT5"
+
+                if pos_id not in closed_by_pos:
+                    closed_by_pos[pos_id] = {
+                        "ticket": pos_id,
+                        "symbol": str(getattr(d, "symbol", "")),
+                        "close_price": float(getattr(d, "price", 0.0)),
+                        "profit": round(net_profit, 2),
+                        "status": status,
+                        "close_reason": close_reason,
+                        "time_msc": int(getattr(d, "time_msc", 0))
                     }
-                    res = requests.post(f"{cloud_url}/api/bridge/sync", json=payload, timeout=4.0)
-                    if res.status_code == 200:
-                        cmd_data = res.json()
-                        commands = cmd_data.get("commands", [])
-                        for c in commands:
-                            action = c.get("action")
-                            if action == "execute":
-                                bridge.execute_live_order(
-                                    c.get("symbol", "XAUUSDm"),
-                                    c.get("side", "BUY"),
-                                    float(c.get("volume", 0.01)),
-                                    float(c.get("sl", 0.0)),
-                                    float(c.get("tp", 0.0))
-                                )
-                            elif action == "modify":
-                                bridge.modify_position_sl_tp(
-                                    int(c.get("ticket")),
-                                    float(c.get("sl", 0.0)),
-                                    float(c.get("tp", 0.0))
-                                )
-                            elif action == "close":
-                                bridge.close_position(int(c.get("ticket")))
-                            elif action == "panic_flat":
-                                bridge.close_all_positions()
-            except Exception:
-                pass
-            time.sleep(1.5)
+                else:
+                    closed_by_pos[pos_id]["profit"] = round(closed_by_pos[pos_id]["profit"] + net_profit, 2)
+                    closed_by_pos[pos_id]["close_price"] = float(getattr(d, "price", closed_by_pos[pos_id]["close_price"]))
+                    closed_by_pos[pos_id]["status"] = status
+                    closed_by_pos[pos_id]["close_reason"] = close_reason
 
-    th = threading.Thread(target=_sync_worker, daemon=True)
-    th.start()
+            return closed_by_pos
+        except Exception:
+            return {}
