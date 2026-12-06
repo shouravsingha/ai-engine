@@ -3,6 +3,7 @@ FastAPI Server for Disciplined XAUUSDm Scalping & Intraday Trading Engine.
 """
 
 import os
+from contextlib import asynccontextmanager
 from fastapi import FastAPI
 from fastapi.responses import JSONResponse, FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -12,7 +13,15 @@ from typing import Optional
 from app.core.orchestrator import MasterOrchestrator
 from app.config import cfg
 
-app = FastAPI(title="Disciplined XAUUSDm Quant Trading Engine", version="4.0.0")
+
+@asynccontextmanager
+async def lifespan(app_instance: FastAPI):
+    orchestrator.start_background_loop()
+    yield
+    orchestrator.is_running = False
+
+
+app = FastAPI(title="Disciplined XAUUSDm Quant Trading Engine", version="4.0.0", lifespan=lifespan)
 orchestrator = MasterOrchestrator()
 
 FRONTEND_DIST = os.path.join(os.path.dirname(os.path.abspath(__file__)), "frontend", "dist")
@@ -150,11 +159,6 @@ def get_btc_chart(interval: str = "15m", limit: int = 350):
         "candles": candles,
         "setup_plan": setup_plan
     })
-
-
-@app.on_event("startup")
-def startup_event():
-    orchestrator.start_background_loop()
 
 
 @app.get("/")

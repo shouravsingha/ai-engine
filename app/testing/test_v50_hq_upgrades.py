@@ -189,21 +189,24 @@ class TestV50HQUpgrades(unittest.TestCase):
 
     def test_limit_order_execution_and_cancel_stale(self):
         """Tests pending limit order parameter support and stale order cleanup method."""
-        bridge = ExnessBridge()
-        self.assertTrue(hasattr(bridge, "execute_live_order"))
-        self.assertTrue(hasattr(bridge, "cancel_stale_pending_orders"))
+        with patch("app.trading.exness_bridge.ExnessBridge.try_initialize_mt5", return_value=False), \
+             patch("app.trading.exness_bridge.ExnessBridge.refresh_balance", return_value=None):
+            bridge = ExnessBridge()
+            self.assertTrue(hasattr(bridge, "execute_live_order"))
+            self.assertTrue(hasattr(bridge, "cancel_stale_pending_orders"))
 
-        # When offline or tunnel mode, execute_live_order queues command
-        res = bridge.execute_live_order(
-            symbol="XAUUSDm",
-            side="BUY",
-            volume=0.01,
-            sl=2690.0,
-            tp=2720.0,
-            is_limit_order=True,
-            limit_price=2695.0
-        )
-        self.assertIn(res.get("status"), ["queued", "rejected", "success", "error"])
+            # When offline or tunnel mode, execute_live_order queues command
+            res = bridge.execute_live_order(
+                symbol="XAUUSDm",
+                side="BUY",
+                volume=0.01,
+                sl=2690.0,
+                tp=2720.0,
+                is_limit_order=True,
+                limit_price=2695.0
+            )
+            self.assertEqual(res.get("status"), "queued")
+            self.assertEqual(bridge.cancel_stale_pending_orders(), 0)
 
 
 if __name__ == "__main__":
