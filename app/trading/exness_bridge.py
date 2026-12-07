@@ -71,6 +71,7 @@ class ExnessBridge:
         self.algo_trading_enabled = False
         self.trade_allowed = False
         self.tradeapi_disabled = True
+        self._last_reconnect_attempt_ts = 0.0
 
         self.try_initialize_mt5()
 
@@ -178,8 +179,24 @@ class ExnessBridge:
                         self.floating_pnl = round(total_profit, 2)
                 else:
                     self.connected = False
+                    self.live_terminal = False
+                    self._attempt_mt5_reconnect()
             except Exception:
-                pass
+                self.connected = False
+                self.live_terminal = False
+                self._attempt_mt5_reconnect()
+
+    def _attempt_mt5_reconnect(self, cooldown_seconds: float = 15.0) -> bool:
+        """Re-initializes MT5 IPC handle after terminal restart or transient disconnect."""
+        now_ts = time.time()
+        if (now_ts - self._last_reconnect_attempt_ts) < cooldown_seconds:
+            return False
+        self._last_reconnect_attempt_ts = now_ts
+        try:
+            mt5.shutdown()
+        except Exception:
+            pass
+        return self.try_initialize_mt5()
 
     def execute_live_order(
         self,

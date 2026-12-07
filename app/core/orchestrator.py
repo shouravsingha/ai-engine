@@ -481,6 +481,9 @@ class MasterOrchestrator:
                 self.log("⚠️ WATCHDOG: MT5 terminal disconnected!")
                 self.telegram.send_message("⚠️ <b>WATCHDOG ALERT:</b> MT5 terminal disconnected!", force=True)
         else:
+            if self._mt5_disconnect_alerted:
+                self.log("✅ WATCHDOG: MT5 terminal reconnected!")
+                self.telegram.send_message("✅ <b>WATCHDOG RECOVERY:</b> MT5 terminal reconnected!", force=True)
             self._mt5_disconnect_alerted = False
 
         current_equity = self.exness.equity if self.exness.equity > 0 else self.exness.balance

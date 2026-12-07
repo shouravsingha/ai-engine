@@ -208,6 +208,22 @@ class TestV50HQUpgrades(unittest.TestCase):
             self.assertEqual(res.get("status"), "queued")
             self.assertEqual(bridge.cancel_stale_pending_orders(), 0)
 
+    def test_mt5_auto_reconnect_on_disconnect(self):
+        """Tests that ExnessBridge attempts mt5 shutdown + re-init when account_info returns None."""
+        with patch("app.trading.exness_bridge.ExnessBridge.try_initialize_mt5", return_value=False) as mock_init, \
+             patch("app.trading.exness_bridge.mt5") as mock_mt5:
+            bridge = ExnessBridge()
+            bridge.connected = True
+            bridge.live_terminal = True
+            mock_init.reset_mock()
+            mock_init.return_value = True
+            mock_mt5.account_info.return_value = None
+
+            bridge.refresh_balance()
+
+            mock_mt5.shutdown.assert_called_once()
+            mock_init.assert_called_once()
+
 
 if __name__ == "__main__":
     unittest.main()
