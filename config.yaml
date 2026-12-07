@@ -184,7 +184,7 @@ sizing:
   risk_pct_intraday: 1.50            # % of equity to risk on intraday
   risk_pct_intraday_max: 2.50        # Max intraday risk %
   intraday_min_lot: 0.02             # Guarantees 0.02 lot for intraday so 50% partial (0.01) is splittable
-  micro_min_lot_max_risk_usd: 4.80   # Calibrated HQ cap: supports Gold FVG_MITIGATION/BREAKOUT ($2.7-$4.6 SL) while blocking wide stops
+  micro_min_lot_max_risk_usd: 6.00   # Calibrated HQ cap: supports Gold/BTC 0.01-lot setups up to $6.00 SL while blocking extreme wide stops
   min_lot: 0.01                      # Broker minimum lot
   lot_step: 0.01                     # Broker lot step
   max_lot: 10.00                     # Max lot ceiling (crypto is strictly clamped by crypto_fallback.max_lot)
